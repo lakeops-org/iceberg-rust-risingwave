@@ -146,6 +146,40 @@ VALUES
     (3, PARSE_JSON('42'))
 """)
 
+# Create a format-v3 table whose Variant column Spark shreds on write
+# (`write.parquet.shred-variants`, Iceberg 1.11+). Spark infers each file's shredding schema
+# from its first `write.parquet.variant-inference-buffer-size` (100) rows, so the 150 uniform
+# rows come first and get `a` (bigint) and `b` (string) shredded; the trailing rows then
+# exercise the unshredded fallbacks: a type mismatch, a non-shredded field, an array, a
+# Variant null and a SQL NULL. COALESCE(1) keeps everything in one file.
+spark.sql("""
+CREATE OR REPLACE TABLE rest.default.test_shredded_variant_column (
+    id INT,
+    v VARIANT
+)
+USING iceberg
+TBLPROPERTIES (
+    'format-version'='3',
+    'write.parquet.shred-variants'='true'
+)
+""")
+spark.sql("""
+INSERT INTO rest.default.test_shredded_variant_column
+SELECT /*+ COALESCE(1) */ id, v FROM (
+    SELECT s AS id, PARSE_JSON(CONCAT('{"a": ', s, ', "b": "row', s, '"}')) AS v
+    FROM (SELECT EXPLODE(SEQUENCE(1, 150)) AS s)
+    UNION ALL
+    SELECT * FROM VALUES
+        (151, PARSE_JSON('{"a": "not a number", "b": "x"}')),
+        (152, PARSE_JSON('{"a": 7, "b": "y", "c": {"d": true}}')),
+        (153, PARSE_JSON('[1, 2, 3]')),
+        (154, PARSE_JSON('null')),
+        (155, CAST(NULL AS VARIANT))
+    AS t(id, v)
+)
+ORDER BY id
+""")
+
 #  Create a table with various types
 spark.sql("""
 CREATE OR REPLACE TABLE rest.default.types_test USING ICEBERG AS 

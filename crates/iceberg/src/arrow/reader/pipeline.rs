@@ -33,6 +33,7 @@ use parquet::arrow::{
 use parquet::encryption::decrypt::FileDecryptionProperties;
 
 use super::row_lineage::synthesize_row_id_column;
+use super::variant::{VariantUnshredder, validate_shredded_variants};
 use super::{
     ArrowFileReader, ArrowReader, ParquetReadOptions, add_fallback_field_ids_to_arrow_schema,
     apply_name_mapping_to_arrow_schema, find_leaf_by_field_id,
@@ -353,6 +354,14 @@ impl FileScanTaskReader {
             .filter(|&&id| !is_metadata_field(id))
             .copied()
             .collect();
+
+        // Fail early on a shredded variant whose `typed_value` layout the shredding spec
+        // does not allow, before any data is read.
+        validate_shredded_variants(
+            record_batch_stream_builder.parquet_schema(),
+            &task.schema,
+            &project_field_ids_without_metadata,
+        )?;
 
         // Create projection mask based on field IDs
         // - If file has embedded IDs: field-ID-based projection
@@ -679,8 +688,14 @@ impl FileScanTaskReader {
         // batches (using the reader-produced `_pos` position) before the transformer, which
         // then passes it through as a virtual field.
         let first_row_id = task.first_row_id;
+        let mut variant_unshredder = VariantUnshredder::try_new(task.schema_ref());
         let record_batch_stream = record_batch_stream_builder.build()?.map(move |batch| {
             let mut batch = batch.map_err(|err| -> Error { err.into() })?;
+            // Fold shredded variants back into `{metadata, value}` before the transformer,
+            // whose target schema holds the unshredded variant storage.
+            if let Some(variant_unshredder) = variant_unshredder.as_mut() {
+                batch = variant_unshredder.unshred(batch)?;
+            }
             if project_row_id {
                 batch = synthesize_row_id_column(batch, first_row_id)?;
             }

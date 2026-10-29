@@ -251,16 +251,14 @@ fn parse_bytes_entry(v: Vec<BytesEntry>, schema: &Schema) -> Result<HashMap<i32,
             .or_else(|| metadata_columns::get_metadata_field(entry.key).ok());
 
         if let Some(field) = field {
-            let data_type = field
-                .field_type
-                .as_primitive_type()
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("field {} is not a primitive type", field.name),
-                    )
-                })?
-                .clone();
+            let Some(data_type) = field.field_type.as_primitive_type() else {
+                // The spec stores a variant's bounds as a serialized Variant object keyed by
+                // normalized JSON path, which `Datum` cannot represent. Bounds are only a
+                // pruning hint (Java keeps them as opaque bytes), so skip the entry rather
+                // than fail the whole manifest.
+                continue;
+            };
+            let data_type = data_type.clone();
             if data_type == PrimitiveType::String
                 && std::str::from_utf8(entry.value.as_ref()).is_err()
             {
@@ -651,6 +649,49 @@ mod tests {
                 },
             ],
             &schema(),
+        )
+        .unwrap();
+
+        assert_eq!(result.get(&1), Some(&Datum::int(42)));
+        assert!(!result.contains_key(&2));
+    }
+
+    #[test]
+    fn test_parse_bytes_entry_skips_variant_bound() {
+        use parquet::variant::VariantBuilder;
+
+        use crate::spec::manifest::_serde::{BytesEntry, parse_bytes_entry};
+        use crate::spec::{NestedField, PrimitiveType, Type, VariantType};
+
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "v", Type::Variant(VariantType)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        // A spec variant bound, as Java's `ParquetMetrics` writes it: v1 metadata followed by
+        // an object keyed by normalized JSON path.
+        let mut builder = VariantBuilder::new();
+        let mut object = builder.new_object();
+        object.insert("$['a']", 7_i32);
+        object.finish();
+        let (metadata, value) = builder.finish();
+        let variant_bound = [metadata, value].concat();
+
+        let result = parse_bytes_entry(
+            vec![
+                BytesEntry {
+                    key: 1,
+                    value: serde_bytes::ByteBuf::from(42_i32.to_le_bytes().to_vec()),
+                },
+                BytesEntry {
+                    key: 2,
+                    value: serde_bytes::ByteBuf::from(variant_bound),
+                },
+            ],
+            &schema,
         )
         .unwrap();
 

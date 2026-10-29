@@ -142,7 +142,7 @@ impl ArrowReader {
         };
 
         if entering_variant && variant_field_id.is_some() {
-            Self::validate_unshredded_variant_storage(data_type)?;
+            Self::validate_variant_storage(data_type)?;
         }
 
         match data_type {
@@ -194,22 +194,19 @@ impl ArrowReader {
         Ok(())
     }
 
-    fn validate_unshredded_variant_storage(data_type: &DataType) -> Result<()> {
+    /// Validates the top-level group of a variant column per the Parquet Variant shredding
+    /// spec: a binary `metadata`, plus at least one of a binary `value` and a `typed_value`.
+    ///
+    /// The shredded value types under `typed_value` are validated against the Parquet schema
+    /// by [`super::variant::validate_shredded_variants`], and the shredded columns are folded
+    /// back into `value` after decoding by [`super::variant::VariantUnshredder`].
+    fn validate_variant_storage(data_type: &DataType) -> Result<()> {
         let DataType::Struct(fields) = data_type else {
             return Err(Error::new(
                 ErrorKind::DataInvalid,
                 format!("Variant storage must be a Struct, got {data_type}"),
             ));
         };
-
-        if fields.iter().any(|field| field.name() == "typed_value") {
-            return Err(Error::new(
-                ErrorKind::FeatureUnsupported,
-                "Reading shredded variant columns is not supported yet: found a \
-                 `typed_value` sub-field. Only unshredded variants (metadata + value) \
-                 can be read.",
-            ));
-        }
 
         let is_binary = |data_type: &DataType| {
             matches!(
@@ -219,15 +216,20 @@ impl ArrowReader {
         };
         let metadata = fields.iter().find(|field| field.name() == "metadata");
         let value = fields.iter().find(|field| field.name() == "value");
-        if fields.len() != 2
+        let typed_value = fields.iter().find(|field| field.name() == "typed_value");
+        let has_unexpected_field = fields
+            .iter()
+            .any(|field| !matches!(field.name().as_str(), "metadata" | "value" | "typed_value"));
+        if has_unexpected_field
             || metadata.is_none_or(|field| !is_binary(field.data_type()))
-            || value.is_none_or(|field| !is_binary(field.data_type()))
+            || value.is_some_and(|field| !is_binary(field.data_type()))
+            || (value.is_none() && typed_value.is_none())
         {
             return Err(Error::new(
                 ErrorKind::DataInvalid,
                 format!(
-                    "Unshredded variant storage must contain exactly binary `metadata` \
-                     and `value` fields, got {data_type}"
+                    "Variant storage must contain a binary `metadata` field and at least one \
+                     of a binary `value` field and a `typed_value` field, got {data_type}"
                 ),
             ));
         }
@@ -341,6 +343,8 @@ impl ArrowReader {
             }),
             arrow_schema.metadata().clone(),
         );
+        let projected_arrow_schema =
+            super::variant::tag_variant_fields(projected_arrow_schema, iceberg_schema_of_task);
         let iceberg_schema = arrow_schema_to_schema(&projected_arrow_schema)?;
 
         fields.filter_leaves(|idx, _field| {
@@ -1033,22 +1037,45 @@ message schema {
     }
 
     #[test]
-    fn test_variant_projection_validates_unshredded_storage() {
-        let shredded = DataType::Struct(
-            vec![
-                Arc::new(Field::new("metadata", DataType::Binary, false)),
-                Arc::new(Field::new("value", DataType::Binary, true)),
-                Arc::new(Field::new("typed_value", DataType::Int64, true)),
-            ]
-            .into(),
-        );
-        let error = ArrowReader::validate_unshredded_variant_storage(&shredded).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::FeatureUnsupported);
+    fn test_variant_projection_validates_variant_storage() {
+        let struct_of = |fields: Vec<Field>| {
+            DataType::Struct(fields.into_iter().map(Arc::new).collect::<Vec<_>>().into())
+        };
+        let metadata = || Field::new("metadata", DataType::Binary, false);
 
-        let malformed =
-            DataType::Struct(vec![Arc::new(Field::new("metadata", DataType::Utf8, false))].into());
-        let error = ArrowReader::validate_unshredded_variant_storage(&malformed).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        // Unshredded, partially shredded and fully shredded (no `value`) layouts are valid.
+        for valid in [
+            struct_of(vec![
+                metadata(),
+                Field::new("value", DataType::Binary, false),
+            ]),
+            struct_of(vec![
+                metadata(),
+                Field::new("value", DataType::Binary, true),
+                Field::new("typed_value", DataType::Int64, true),
+            ]),
+            struct_of(vec![
+                metadata(),
+                Field::new("typed_value", DataType::Int64, true),
+            ]),
+        ] {
+            ArrowReader::validate_variant_storage(&valid).unwrap();
+        }
+
+        for malformed in [
+            DataType::Binary,
+            struct_of(vec![Field::new("metadata", DataType::Utf8, false)]),
+            struct_of(vec![metadata()]),
+            struct_of(vec![metadata(), Field::new("value", DataType::Utf8, false)]),
+            struct_of(vec![
+                metadata(),
+                Field::new("value", DataType::Binary, false),
+                Field::new("extra", DataType::Binary, true),
+            ]),
+        ] {
+            let error = ArrowReader::validate_variant_storage(&malformed).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::DataInvalid, "{malformed}");
+        }
     }
 
     #[test]
