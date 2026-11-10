@@ -19,11 +19,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::StreamExt;
 use uuid::Uuid;
 
 use super::snapshot::{DefaultManifestProcess, SnapshotProducer, data_file_identity};
+use crate::actions::maintenance::spawn_load_manifest;
 use crate::error::Result;
 use crate::spec::{
     DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestEntry, ManifestFile,
@@ -221,10 +223,13 @@ impl<M: ReplaceFilesMode> SnapshotProduceOperation for ReplaceFilesOperation<M> 
             return Ok(current_manifests);
         }
 
-        let mut existing_files = Vec::new();
+        let mut outputs = snapshot_produce.new_manifest_write_queue();
         let mut deleted_entries = Vec::new();
         let mut delete_survivors: BTreeMap<i32, Vec<ManifestEntry>> = BTreeMap::new();
         let file_io = snapshot_produce.table.file_io().clone();
+        let runtime = snapshot_produce.table.runtime().clone();
+        // Loads are spawned so decoding runs in parallel and keeps going while this loop
+        // awaits manifest writes; `buffered` keeps the manifest-list order.
         let mut manifests =
             futures::stream::iter(current_manifests.into_iter().filter(|manifest| {
                 // Drop old deletion-only manifests; retained snapshots keep their references.
@@ -232,30 +237,44 @@ impl<M: ReplaceFilesMode> SnapshotProduceOperation for ReplaceFilesOperation<M> 
                 manifest.has_added_files() || manifest.has_existing_files()
             }))
             .map(|manifest_file| {
-                let file_io = file_io.clone();
                 let should_load = snapshot_produce
                     .has_removed_files_for_manifest_type(manifest_file.content)
                     && self
                         .affected_manifest_paths
                         .as_ref()
                         .is_none_or(|paths| paths.contains(&manifest_file.manifest_path));
+                let load = should_load
+                    .then(|| spawn_load_manifest(&runtime, file_io.clone(), manifest_file.clone()));
                 async move {
-                    let manifest = if should_load {
-                        Some(manifest_file.load_manifest(&file_io).await?)
-                    } else {
-                        None
+                    let manifest = match load {
+                        Some(load) => Some(load.await??),
+                        None => None,
                     };
                     Result::Ok((manifest_file, manifest))
                 }
             })
             .buffered(self.manifest_load_concurrency);
 
-        while let Some(manifest) = manifests.next().await {
+        let started = std::time::Instant::now();
+        let (mut wait, mut scan, mut write) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let (mut loaded, mut skipped, mut rewritten) = (0usize, 0usize, 0usize);
+        let (mut entries_scanned, mut entries_written) = (0usize, 0usize);
+
+        loop {
+            let waited = std::time::Instant::now();
+            let Some(manifest) = manifests.next().await else {
+                break;
+            };
+            wait += waited.elapsed();
             let (manifest_file, manifest) = manifest?;
             let Some(manifest) = manifest else {
-                existing_files.push(manifest_file);
+                skipped += 1;
+                outputs.push_written(manifest_file);
                 continue;
             };
+            let scanning = std::time::Instant::now();
+            loaded += 1;
+            entries_scanned += manifest.entries().len();
             let found_deleted_files: HashSet<_> = manifest
                 .entries()
                 .iter()
@@ -280,7 +299,8 @@ impl<M: ReplaceFilesMode> SnapshotProduceOperation for ReplaceFilesOperation<M> 
                 .collect();
 
             if found_deleted_files.is_empty() {
-                existing_files.push(manifest_file.clone());
+                outputs.push_written(manifest_file.clone());
+                scan += scanning.elapsed();
             } else {
                 // Rewrite the manifest file without the deleted data files
                 let survives = |entry: &ManifestEntry| {
@@ -299,6 +319,7 @@ impl<M: ReplaceFilesMode> SnapshotProduceOperation for ReplaceFilesOperation<M> 
                                 .filter(|entry| survives(entry))
                                 .map(|entry| entry.as_ref().clone()),
                         );
+                    scan += scanning.elapsed();
                 } else if manifest.entries().iter().any(|entry| survives(entry)) {
                     let mut manifest_writer = snapshot_produce.new_manifest_writer(
                         manifest_file.content,
@@ -311,31 +332,66 @@ impl<M: ReplaceFilesMode> SnapshotProduceOperation for ReplaceFilesOperation<M> 
                         // their file sequence number.
                         if survives(entry) {
                             manifest_writer.add_existing_entry(entry.as_ref().clone())?;
+                            entries_written += 1;
                         }
                     }
+                    scan += scanning.elapsed();
 
-                    existing_files.push(manifest_writer.write_manifest_file().await?);
+                    let writing = std::time::Instant::now();
+                    outputs.push_write(manifest_writer).await?;
+                    write += writing.elapsed();
+                    rewritten += 1;
+                } else {
+                    scan += scanning.elapsed();
                 }
             }
         }
+
+        // Every rewrite must finish before this returns: `prepare_manifests` uses these manifests
+        // to decide which delete files are still needed.
+        drop(manifests);
+        let write_concurrency = outputs.limit();
+        let writing = std::time::Instant::now();
+        let mut existing_files = outputs.finish().await?;
+        write += writing.elapsed();
 
         // Delete manifests are never merged by manifest merging, and a commit that replaces
         // deletion vectors usually touches many of them. Rewriting each one separately keeps the
         // delete-manifest count growing with every commit, so every later commit and scan opens
         // more files. Writing the survivors of all touched delete manifests into one manifest per
         // spec writes the same entries but shrinks that count.
+        let flushing = std::time::Instant::now();
+        let mut delete_survivors_written = 0usize;
         for (partition_spec_id, survivors) in delete_survivors {
             if survivors.is_empty() {
                 continue;
             }
             let mut manifest_writer = snapshot_produce
                 .new_manifest_writer(ManifestContentType::Deletes, partition_spec_id)?;
+            delete_survivors_written += survivors.len();
             for entry in survivors {
                 // Keep survivors `Existing` with their original sequence numbers.
                 manifest_writer.add_existing_entry(entry)?;
             }
             existing_files.push(manifest_writer.write_manifest_file().await?);
         }
+
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            wait_ms = wait.as_millis() as u64,
+            scan_ms = scan.as_millis() as u64,
+            write_ms = write.as_millis() as u64,
+            write_concurrency,
+            delete_survivors_ms = flushing.elapsed().as_millis() as u64,
+            loaded,
+            skipped,
+            rewritten,
+            entries_scanned,
+            entries_written,
+            delete_survivors_written,
+            deleted_entries = deleted_entries.len(),
+            "Rewrote manifests with removed files"
+        );
 
         *self
             .deleted_entries
@@ -399,6 +455,7 @@ pub struct ReplaceFilesAction<M: ReplaceFilesMode> {
     check_file_existence: bool,
     validate_from_snapshot_id: Option<i64>,
     manifest_load_concurrency: usize,
+    manifest_write_concurrency: usize,
 
     state: Mutex<RewriteFilesState>,
 
@@ -432,6 +489,7 @@ impl<M: ReplaceFilesMode> ReplaceFilesAction<M> {
             check_file_existence: false,
             validate_from_snapshot_id: None,
             manifest_load_concurrency: DEFAULT_MANIFEST_LOAD_CONCURRENCY,
+            manifest_write_concurrency: 1,
             state: Mutex::new(RewriteFilesState::default()),
             _mode: PhantomData,
         }
@@ -620,6 +678,7 @@ impl<M: ReplaceFilesMode> ReplaceFilesAction<M> {
         if let Some(branch) = &self.target_branch {
             snapshot_producer.set_target_branch(branch.clone());
         }
+        snapshot_producer.set_manifest_write_concurrency(self.manifest_write_concurrency);
         if self.enable_delete_filter_manager {
             snapshot_producer.enable_delete_filter_manager(self.manifest_load_concurrency)?;
         }
@@ -694,8 +753,21 @@ impl<M: ReplaceFilesMode> ReplaceFilesAction<M> {
             .map(data_file_identity)
             .collect();
 
-        for manifest_file in &delta {
-            let manifest = manifest_file.load_manifest(table.file_io()).await?;
+        // `buffered` keeps delta order, so the first violation (and any load error ahead
+        // of it) is the same one the sequential loop would hit.
+        let started = std::time::Instant::now();
+        let file_io = table.file_io().clone();
+        let runtime = table.runtime().clone();
+        let mut manifests = futures::stream::iter(delta.iter().cloned())
+            .map(|manifest_file| {
+                let content = manifest_file.content;
+                let load = spawn_load_manifest(&runtime, file_io.clone(), manifest_file);
+                async move { Result::Ok((content, load.await??)) }
+            })
+            .buffered(self.manifest_load_concurrency);
+
+        while let Some(manifest) = manifests.next().await {
+            let (content, manifest) = manifest?;
             for entry in manifest.entries() {
                 if entry.status() != ManifestStatus::Added {
                     return Ok(None);
@@ -709,7 +781,7 @@ impl<M: ReplaceFilesMode> ReplaceFilesAction<M> {
                     return Ok(None);
                 }
 
-                if manifest_file.content == ManifestContentType::Deletes {
+                if content == ManifestContentType::Deletes {
                     match file.content_type() {
                         DataContentType::EqualityDeletes => {
                             let Some(new_data_sequence_number) = self.new_data_file_sequence_number
@@ -734,6 +806,12 @@ impl<M: ReplaceFilesMode> ReplaceFilesAction<M> {
                 }
             }
         }
+        drop(manifests);
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            delta_manifests = delta.len(),
+            "Validated append-only delta for retry reuse"
+        );
 
         Ok(Some(delta))
     }
@@ -750,6 +828,20 @@ impl ReplaceFilesAction<Rewrite> {
     /// properties from [`Self::set_snapshot_properties`] take precedence.
     pub fn set_inherit_parent_snapshot_properties(mut self, inherit: bool) -> Self {
         self.inherit_parent_snapshot_properties = inherit;
+        self
+    }
+
+    /// Set how many manifests are written at once, capped at the available CPU cores.
+    ///
+    /// Above 1, rewritten data manifests are written in parallel and removed data files are
+    /// split into manifests of about `commit.manifest.target-size-bytes`. Output order,
+    /// manifest entries and delete file handling don't change. Defaults to 1.
+    pub fn set_manifest_write_concurrency(mut self, limit: usize) -> Self {
+        assert!(
+            limit > 0,
+            "manifest write concurrency must be greater than zero"
+        );
+        self.manifest_write_concurrency = limit;
         self
     }
 }
@@ -828,6 +920,7 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
                     .validate_no_new_deletes_for_data_files(
                         starting_snapshot_id,
                         self.new_data_file_sequence_number.is_some(),
+                        self.manifest_load_concurrency,
                     )
                     .await?;
             }
@@ -874,6 +967,7 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
                 .validate_no_new_deletes_for_data_files(
                     starting_snapshot_id,
                     self.new_data_file_sequence_number.is_some(),
+                    self.manifest_load_concurrency,
                 )
                 .await?;
         }
@@ -1881,6 +1975,99 @@ mod tests {
         assert_eq!(deleted_entries[0].snapshot_id(), Some(112));
         assert_eq!(deleted_entries[0].sequence_number(), Some(1));
         assert_eq!(deleted_entries[0].file_sequence_number, Some(1));
+    }
+
+    /// Spawned, concurrent manifest loads must produce the same manifests, in the same
+    /// order and with the same names, as loading one at a time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_rewrite_concurrent_loads_match_sequential_loads() {
+        let base = retry_test_table();
+        let mut manifests = Vec::new();
+        let mut removed = Vec::new();
+        for i in 0..24 {
+            let path = format!("memory:///test/location/metadata/order-source-{i}.avro");
+            // Every third manifest is unaffected; the rest mix a removed and a kept file.
+            let files = if i % 3 == 0 {
+                vec![retry_test_data_file(&format!(
+                    "test/order-unaffected-{i}.parquet"
+                ))]
+            } else {
+                let file = retry_test_data_file(&format!("test/order-removed-{i}.parquet"));
+                removed.push(file.clone());
+                vec![
+                    file,
+                    retry_test_data_file(&format!("test/order-kept-{i}.parquet")),
+                ]
+            };
+            manifests.push(write_retry_test_manifest(&base, &path, 112, 1, files).await);
+        }
+        let snapshot = write_retry_test_snapshot(
+            &base,
+            "memory:///test/location/metadata/order-list.avro",
+            112,
+            1,
+            None,
+            manifests.clone(),
+            3,
+        )
+        .await;
+        let table = retry_test_table_at_snapshot(&base, snapshot);
+
+        // Output paths are `<commit-uuid>-m<N>.avro`; compare everything after the uuid.
+        async fn rewrite(
+            table: &Table,
+            manifests: &[ManifestFile],
+            removed: &[DataFile],
+            concurrency: usize,
+        ) -> (Vec<(String, Vec<(String, ManifestStatus)>)>, Vec<String>) {
+            let commit_uuid = Uuid::now_v7();
+            let mut producer = SnapshotProducer::new(
+                table,
+                commit_uuid,
+                None,
+                HashMap::new(),
+                vec![],
+                vec![],
+                removed.to_vec(),
+                vec![],
+            );
+            let operation = ReplaceFilesOperation::<Rewrite>::with_current_manifests(
+                manifests.to_vec(),
+                None,
+                concurrency,
+            );
+            let existing = operation.existing_manifest(&mut producer).await.unwrap();
+            let mut out = Vec::new();
+            for manifest_file in existing {
+                let name = manifest_file
+                    .manifest_path
+                    .replace(&commit_uuid.to_string(), "<uuid>");
+                let entries = manifest_file
+                    .load_manifest(table.file_io())
+                    .await
+                    .unwrap()
+                    .entries()
+                    .iter()
+                    .map(|entry| (entry.data_file().file_path().to_string(), entry.status()))
+                    .collect();
+                out.push((name, entries));
+            }
+            let deleted = operation
+                .delete_entries(&producer)
+                .await
+                .unwrap()
+                .iter()
+                .map(|entry| entry.data_file().file_path().to_string())
+                .collect();
+            (out, deleted)
+        }
+
+        let expected = rewrite(&table, &manifests, &removed, 1).await;
+        assert_eq!(expected.0.len(), manifests.len());
+        assert_eq!(expected.1.len(), removed.len());
+        for _ in 0..20 {
+            assert_eq!(rewrite(&table, &manifests, &removed, 16).await, expected);
+        }
     }
 
     #[tokio::test]
@@ -2942,7 +3129,8 @@ mod tests {
             .file_path("test/replacement.parquet".to_string())
             .file_format(DataFileFormat::Parquet)
             .file_size_in_bytes(100)
-            .record_count(1)
+            // Nothing is removed, so a replace may not add rows.
+            .record_count(0)
             .partition_spec_id(table.metadata().default_partition_spec_id())
             .partition(Struct::from_iter([Some(Literal::long(300))]))
             .build()
@@ -3029,7 +3217,8 @@ mod tests {
             .file_path("test/compacted.parquet".to_string())
             .file_format(DataFileFormat::Parquet)
             .file_size_in_bytes(100)
-            .record_count(1)
+            // Nothing is removed, so a replace may not add rows.
+            .record_count(0)
             .partition_spec_id(table.metadata().default_partition_spec_id())
             .partition(Struct::from_iter([Some(Literal::long(300))]))
             .build()
@@ -3544,7 +3733,8 @@ mod tests {
             .file_path("test/encrypted-replacement.parquet".to_string())
             .file_format(DataFileFormat::Parquet)
             .file_size_in_bytes(100)
-            .record_count(1)
+            // Nothing is removed, so a replace may not add rows.
+            .record_count(0)
             .partition_spec_id(table.metadata().default_partition_spec_id())
             .partition(Struct::empty())
             .build()
@@ -4509,5 +4699,514 @@ mod tests {
             "unexpected message: {}",
             err.message()
         );
+    }
+
+    fn with_manifest_target_size(table: Table, bytes: u64) -> Table {
+        let location = table.metadata_location().unwrap().to_string();
+        let mut properties = table.metadata().properties().clone();
+        properties.insert(
+            crate::transaction::MANIFEST_TARGET_SIZE_BYTES.to_string(),
+            bytes.to_string(),
+        );
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(Some(location))
+            .set_properties(properties)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.with_metadata(Arc::new(metadata))
+    }
+
+    /// What a commit recorded, with manifest paths and the random snapshot id left out.
+    #[derive(Debug, PartialEq)]
+    struct CommitContents {
+        live_manifests: Vec<String>,
+        entries: Vec<String>,
+        removed_data_manifests: usize,
+        removed_data_files: i64,
+        removed_delete_manifests: usize,
+    }
+
+    async fn commit_contents(table: &Table, snapshot: &Snapshot) -> CommitContents {
+        let list = table
+            .manifest_list_reader(&SnapshotRef::new(snapshot.clone()))
+            .load()
+            .await
+            .unwrap();
+        let mut contents = CommitContents {
+            live_manifests: Vec::new(),
+            entries: Vec::new(),
+            removed_data_manifests: 0,
+            removed_data_files: 0,
+            removed_delete_manifests: 0,
+        };
+        for manifest in list.entries() {
+            if manifest.has_added_files() || manifest.has_existing_files() {
+                contents.live_manifests.push(format!(
+                    "{:?} added={:?} existing={:?} deleted={:?} seq={} min_seq={}",
+                    manifest.content,
+                    manifest.added_files_count,
+                    manifest.existing_files_count,
+                    manifest.deleted_files_count,
+                    manifest.sequence_number,
+                    manifest.min_sequence_number,
+                ));
+            } else if manifest.content == ManifestContentType::Data {
+                contents.removed_data_manifests += 1;
+                contents.removed_data_files += i64::from(manifest.deleted_files_count.unwrap());
+            } else {
+                contents.removed_delete_manifests += 1;
+            }
+            let loaded = manifest.load_manifest(table.file_io()).await.unwrap();
+            for entry in loaded.entries() {
+                let snapshot_id = if entry.snapshot_id() == Some(snapshot.snapshot_id()) {
+                    "this".to_string()
+                } else {
+                    format!("{:?}", entry.snapshot_id())
+                };
+                contents.entries.push(format!(
+                    "{} {:?} snapshot={snapshot_id} seq={:?} file_seq={:?}",
+                    entry.data_file().file_path(),
+                    entry.status(),
+                    entry.sequence_number(),
+                    entry.file_sequence_number,
+                ));
+            }
+        }
+        contents.entries.sort_unstable();
+        contents
+    }
+
+    /// Rewrites 14 data files from a table with position and equality deletes, and removes one
+    /// position delete directly. `keep_oldest_data` decides whether the oldest data file
+    /// survives, which decides whether the old delete files can still apply.
+    async fn rewrite_with_delete_files(
+        keep_oldest_data: bool,
+        write_concurrency: Option<usize>,
+        target_size: u64,
+    ) -> CommitContents {
+        let base = retry_test_table();
+        let name = if keep_oldest_data { "keep" } else { "drop" };
+        let metadata_path =
+            |file: &str| format!("memory:///test/location/metadata/{name}-{file}.avro");
+        let data = |file: &str| retry_test_data_file(&format!("test/{name}-{file}.parquet"));
+
+        let mut oldest_manifest = vec![data("removed-oldest")];
+        if keep_oldest_data {
+            oldest_manifest.push(data("kept-oldest"));
+        }
+        let mut removed: Vec<DataFile> = vec![data("removed-oldest"), data("removed")];
+        let mut second_manifest = vec![data("removed"), data("kept")];
+        for i in 0..12 {
+            removed.push(data(&format!("removed-{i}")));
+            second_manifest.push(data(&format!("removed-{i}")));
+        }
+        let removed_position_delete =
+            retry_test_position_delete_file(&format!("test/{name}-pos-removed.parquet"), None);
+        let manifests = vec![
+            write_retry_test_manifest(&base, &metadata_path("m1"), 101, 1, oldest_manifest).await,
+            write_retry_test_manifest(&base, &metadata_path("m2"), 105, 5, second_manifest).await,
+            write_retry_test_manifest(&base, &metadata_path("m3"), 106, 6, vec![data("untouched")])
+                .await,
+            write_retry_test_delete_manifest(&base, &metadata_path("d1"), 102, 2, vec![
+                retry_test_position_delete_file(
+                    &format!("test/{name}-pos-kept-file.parquet"),
+                    Some(&format!("test/{name}-kept.parquet")),
+                ),
+                retry_test_position_delete_file(
+                    &format!("test/{name}-pos-removed-file.parquet"),
+                    Some(&format!("test/{name}-removed.parquet")),
+                ),
+                retry_test_equality_delete_file(&format!("test/{name}-eq-old.parquet")),
+            ])
+            .await,
+            write_retry_test_delete_manifest(&base, &metadata_path("d2"), 107, 7, vec![
+                retry_test_equality_delete_file(&format!("test/{name}-eq-new.parquet")),
+                removed_position_delete.clone(),
+            ])
+            .await,
+        ];
+        let snapshot =
+            write_retry_test_snapshot(&base, &metadata_path("list"), 107, 7, None, manifests, 6)
+                .await;
+        let table =
+            with_manifest_target_size(retry_test_table_at_snapshot(&base, snapshot), target_size);
+
+        removed.push(removed_position_delete);
+        let transaction = Transaction::new(&table);
+        let mut action = transaction
+            .rewrite_files()
+            .set_enable_delete_filter_manager(true)
+            .set_check_file_existence(true)
+            .add_data_files([data("new")])
+            .delete_files(removed);
+        if let Some(concurrency) = write_concurrency {
+            action = action.set_manifest_write_concurrency(concurrency);
+        }
+        let snapshot = committed_snapshot(Arc::new(action).commit(&table).await.unwrap());
+        commit_contents(&table, &snapshot).await
+    }
+
+    fn entry_status<'a>(contents: &'a CommitContents, path: &str) -> &'a str {
+        let entry = contents
+            .entries
+            .iter()
+            .find(|entry| entry.starts_with(&format!("{path} ")))
+            .unwrap_or_else(|| panic!("no entry for {path}"));
+        entry.split_whitespace().nth(1).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_parallel_manifest_writes_match_sequential_with_delete_files() {
+        for keep_oldest_data in [true, false] {
+            let name = if keep_oldest_data { "keep" } else { "drop" };
+            let sequential =
+                rewrite_with_delete_files(keep_oldest_data, None, 8 * 1024 * 1024).await;
+            assert_eq!(sequential.removed_data_manifests, 1);
+            assert_eq!(sequential.removed_data_files, 14);
+            // The directly removed delete file, plus the old delete manifest once all of its
+            // files are dropped.
+            let removed_delete_manifests = if keep_oldest_data { 1 } else { 2 };
+            assert_eq!(
+                sequential.removed_delete_manifests,
+                removed_delete_manifests
+            );
+
+            // New equality deletes always stay, and a delete of a removed file never does.
+            let status = |file: &str| {
+                entry_status(&sequential, &format!("test/{name}-{file}.parquet")).to_string()
+            };
+            assert_eq!(status("eq-new"), "Existing");
+            assert_eq!(status("pos-removed-file"), "Deleted");
+            assert_eq!(status("pos-removed"), "Deleted");
+            // Old deletes stay only while data old enough for them to apply survives.
+            let old_delete = if keep_oldest_data {
+                "Existing"
+            } else {
+                "Deleted"
+            };
+            assert_eq!(status("eq-old"), old_delete);
+            assert_eq!(status("pos-kept-file"), old_delete);
+
+            for _ in 0..5 {
+                let parallel =
+                    rewrite_with_delete_files(keep_oldest_data, Some(8), 8 * 1024 * 1024).await;
+                assert_eq!(parallel, sequential);
+
+                let split = rewrite_with_delete_files(keep_oldest_data, Some(8), 1).await;
+                assert_eq!(split.removed_data_manifests, 14);
+                assert_eq!(split.removed_delete_manifests, removed_delete_manifests);
+                assert_eq!(split.live_manifests, sequential.live_manifests);
+                assert_eq!(split.entries, sequential.entries);
+                assert_eq!(split.removed_data_files, sequential.removed_data_files);
+            }
+        }
+    }
+
+    async fn lineage_test_table() -> (crate::memory::MemoryCatalog, Table) {
+        use crate::{Catalog, CatalogBuilder};
+        let catalog = crate::memory::MemoryCatalogBuilder::default()
+            .load(
+                "memory",
+                HashMap::from([(
+                    crate::memory::MEMORY_CATALOG_WAREHOUSE.to_string(),
+                    "memory:///lineage".to_string(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let namespace = crate::NamespaceIdent::new("lineage".to_string());
+        catalog
+            .create_namespace(&namespace, HashMap::new())
+            .await
+            .unwrap();
+        let schema = crate::spec::Schema::builder()
+            .with_fields(vec![
+                crate::spec::NestedField::required(
+                    1,
+                    "id",
+                    crate::spec::Type::Primitive(crate::spec::PrimitiveType::Long),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+        let table = catalog
+            .create_table(
+                &namespace,
+                crate::TableCreation::builder()
+                    .name("t".to_string())
+                    .schema(schema)
+                    .format_version(FormatVersion::V3)
+                    .properties(HashMap::from([(
+                        crate::transaction::MANIFEST_TARGET_SIZE_BYTES.to_string(),
+                        "1".to_string(),
+                    )]))
+                    .build(),
+            )
+            .await
+            .unwrap();
+        (catalog, table)
+    }
+
+    fn lineage_data_file(path: String, record_count: u64) -> DataFile {
+        DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(path)
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(record_count)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .build()
+            .unwrap()
+    }
+
+    /// Live files with their `first_row_id`, and how many manifests hold only removed files.
+    async fn live_row_ids(table: &Table) -> (HashMap<String, (i64, u64)>, usize) {
+        let snapshot = table.metadata().current_snapshot().unwrap().clone();
+        let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+        let mut files = HashMap::new();
+        let mut removed_only = 0;
+        for manifest in list.entries() {
+            if !manifest.has_added_files() && !manifest.has_existing_files() {
+                removed_only += 1;
+            }
+            let loaded = manifest.load_manifest(table.file_io()).await.unwrap();
+            for entry in loaded.entries().iter().filter(|entry| entry.is_alive()) {
+                let file = entry.data_file();
+                let previous = files.insert(
+                    file.file_path().to_string(),
+                    (file.first_row_id().unwrap(), file.record_count()),
+                );
+                assert_eq!(previous, None, "a live file must appear once");
+            }
+        }
+        (files, removed_only)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_parallel_manifest_writes_preserve_row_lineage() {
+        let (catalog, mut table) = lineage_test_table().await;
+        let mut files = Vec::new();
+        for m in 0..4 {
+            let manifest: Vec<_> = (0..20)
+                .map(|f| lineage_data_file(format!("memory:///lineage/{m}-{f}.parquet"), 10 + f))
+                .collect();
+            files.extend(manifest.iter().cloned());
+            let transaction = Transaction::new(&table);
+            let transaction = transaction
+                .fast_append()
+                .add_data_files(manifest)
+                .apply(transaction)
+                .unwrap();
+            table = transaction.commit(&catalog).await.unwrap();
+        }
+
+        let (mut before, _) = live_row_ids(&table).await;
+        for round in 0..2 {
+            let removed: Vec<_> = files.drain(..10).collect();
+            let previous_next_row_id = table.metadata().next_row_id();
+            let transaction = Transaction::new(&table);
+            let transaction = transaction
+                .rewrite_files()
+                .set_check_file_existence(true)
+                .set_manifest_write_concurrency(8)
+                .add_data_files([lineage_data_file(
+                    format!("memory:///lineage/new-{round}.parquet"),
+                    100,
+                )])
+                .delete_files(removed.clone())
+                .apply(transaction)
+                .unwrap();
+            table = transaction.commit(&catalog).await.unwrap();
+
+            let snapshot = table.metadata().current_snapshot().unwrap();
+            assert_eq!(snapshot.first_row_id(), Some(previous_next_row_id));
+            assert_eq!(
+                previous_next_row_id + snapshot.added_rows_count().unwrap(),
+                table.metadata().next_row_id()
+            );
+
+            let (after, removed_only) = live_row_ids(&table).await;
+            assert_eq!(removed_only, 10, "one manifest per removed file");
+            for (path, ids) in &before {
+                if removed.iter().any(|file| file.file_path() == path) {
+                    assert!(!after.contains_key(path));
+                } else {
+                    assert_eq!(after.get(path), Some(ids), "row IDs of {path} changed");
+                }
+            }
+
+            let mut ranges: Vec<_> = after
+                .values()
+                .map(|(first, count)| (*first, first + *count as i64))
+                .collect();
+            ranges.sort_unstable();
+            assert!(ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+            assert!(ranges.last().unwrap().1 as u64 <= table.metadata().next_row_id());
+            before = after;
+        }
+    }
+
+    /// A rewrite must not add rows, as in Java. Fewer rows are fine, since delete files may
+    /// already have removed some. Overwrite isn't checked.
+    #[tokio::test]
+    async fn test_replace_rejects_more_added_than_replaced_records() {
+        use crate::Catalog;
+        let (catalog, table) = lineage_test_table().await;
+        let original = lineage_data_file("memory:///lineage/original.parquet".to_string(), 10);
+        let transaction = Transaction::new(&table);
+        let transaction = transaction
+            .fast_append()
+            .add_data_files([original.clone()])
+            .apply(transaction)
+            .unwrap();
+        let table = transaction.commit(&catalog).await.unwrap();
+        let head = table.metadata().current_snapshot_id();
+
+        let replace = |records: u64| {
+            let transaction = Transaction::new(&table);
+            transaction
+                .rewrite_files()
+                .set_check_file_existence(true)
+                .add_data_files([lineage_data_file(
+                    format!("memory:///lineage/new-{records}.parquet"),
+                    records,
+                )])
+                .delete_files([original.clone()])
+                .apply(transaction)
+                .unwrap()
+        };
+
+        let err = replace(11).commit(&catalog).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(
+            err.message(),
+            "Invalid REPLACE operation: 11 added records > 10 replaced records"
+        );
+        assert_eq!(
+            catalog
+                .load_table(table.identifier())
+                .await
+                .unwrap()
+                .metadata()
+                .current_snapshot_id(),
+            head
+        );
+
+        let committed = replace(10).commit(&catalog).await.unwrap();
+        assert_eq!(
+            committed
+                .metadata()
+                .current_snapshot()
+                .unwrap()
+                .summary()
+                .operation,
+            Operation::Replace
+        );
+
+        let transaction = Transaction::new(&committed);
+        let current = lineage_data_file("memory:///lineage/new-10.parquet".to_string(), 10);
+        let fewer = transaction
+            .rewrite_files()
+            .set_check_file_existence(true)
+            .add_data_files([lineage_data_file(
+                "memory:///lineage/fewer.parquet".to_string(),
+                4,
+            )])
+            .delete_files([current.clone()])
+            .apply(transaction)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+
+        let transaction = Transaction::new(&fewer);
+        let shrunk = lineage_data_file("memory:///lineage/fewer.parquet".to_string(), 4);
+        let overwritten = transaction
+            .overwrite_files()
+            .set_check_file_existence(true)
+            .add_data_files([lineage_data_file(
+                "memory:///lineage/more.parquet".to_string(),
+                50,
+            )])
+            .delete_files([shrunk])
+            .apply(transaction)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        assert_eq!(
+            overwritten
+                .metadata()
+                .current_snapshot()
+                .unwrap()
+                .summary()
+                .operation,
+            Operation::Overwrite
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_removed_file_manifests_carried_by_append_and_dropped_by_rewrite() {
+        let (catalog, mut table) = lineage_test_table().await;
+        let files: Vec<_> = (0..6)
+            .map(|f| lineage_data_file(format!("memory:///lineage/f{f}.parquet"), 10))
+            .collect();
+        let transaction = Transaction::new(&table);
+        let transaction = transaction
+            .fast_append()
+            .add_data_files(files.clone())
+            .apply(transaction)
+            .unwrap();
+        table = transaction.commit(&catalog).await.unwrap();
+
+        let rewrite = async |table: &Table, removed: Vec<DataFile>, added: &str| {
+            let transaction = Transaction::new(table);
+            let transaction = transaction
+                .rewrite_files()
+                .set_check_file_existence(true)
+                .set_manifest_write_concurrency(4)
+                .add_data_files([lineage_data_file(added.to_string(), 10)])
+                .delete_files(removed)
+                .apply(transaction)
+                .unwrap();
+            transaction.commit(&catalog).await.unwrap()
+        };
+
+        table = rewrite(
+            &table,
+            files[..3].to_vec(),
+            "memory:///lineage/new-1.parquet",
+        )
+        .await;
+        let (live_after_rewrite, removed_only) = live_row_ids(&table).await;
+        assert_eq!(removed_only, 3);
+
+        let transaction = Transaction::new(&table);
+        let appended = "memory:///lineage/appended.parquet";
+        let transaction = transaction
+            .fast_append()
+            .add_data_files([lineage_data_file(appended.to_string(), 10)])
+            .apply(transaction)
+            .unwrap();
+        table = transaction.commit(&catalog).await.unwrap();
+        let (mut live_after_append, removed_only) = live_row_ids(&table).await;
+        assert_eq!(removed_only, 3, "fast append carries them forward");
+        live_after_append.remove(appended);
+        assert_eq!(live_after_append, live_after_rewrite);
+
+        table = rewrite(
+            &table,
+            files[3..4].to_vec(),
+            "memory:///lineage/new-2.parquet",
+        )
+        .await;
+        let (_, removed_only) = live_row_ids(&table).await;
+        assert_eq!(removed_only, 1, "a rewrite keeps only its own");
     }
 }

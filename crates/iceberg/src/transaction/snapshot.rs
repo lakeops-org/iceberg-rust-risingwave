@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,8 +23,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures::StreamExt;
 use uuid::Uuid;
 
+use crate::actions::maintenance::spawn_load_manifest;
 use crate::delete_file_index::PopulatedDeleteFileIndex;
 use crate::error::Result;
+use crate::runtime::{AbortOnDropHandle, Runtime};
 use crate::scan::DeleteFileContext;
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType,
@@ -146,6 +148,123 @@ pub(crate) trait ManifestProcess: Send + Sync {
     ) -> Vec<ManifestFile>;
 }
 
+/// Rejects a `replace` snapshot that adds more records than it removes.
+///
+/// A replace must not change table data, so it can't add rows. It can add fewer, when
+/// removed files had rows deleted by delete files. Same check as Java's `SnapshotProducer.apply`.
+fn validate_replace_records(summary: &Summary) -> Result<()> {
+    if summary.operation != Operation::Replace {
+        return Ok(());
+    }
+    let records = |key: &str| -> Result<u64> {
+        summary
+            .additional_properties
+            .get(key)
+            .map_or(Ok(0), |value| {
+                value.parse().map_err(|_| {
+                    Error::new(
+                        ErrorKind::DataInvalid,
+                        format!("Invalid {key} in snapshot summary: {value}"),
+                    )
+                })
+            })
+    };
+    let added = records("added-records")?;
+    let replaced = records("deleted-records")?;
+    if added > replaced {
+        return Err(Error::new(
+            ErrorKind::DataInvalid,
+            format!(
+                "Invalid REPLACE operation: {added} added records > {replaced} replaced records"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Manifest outputs kept in input order, with at most `limit` writes running at once.
+///
+/// Row IDs are assigned in manifest-list order, so the order must not depend on which write
+/// finishes first.
+pub(crate) struct ManifestWriteQueue {
+    runtime: Runtime,
+    limit: usize,
+    /// `None` while the manifest for that position is still being written.
+    outputs: Vec<Option<ManifestFile>>,
+    in_flight: VecDeque<(usize, AbortOnDropHandle<Result<ManifestFile>>)>,
+}
+
+impl ManifestWriteQueue {
+    fn new(runtime: Runtime, limit: usize) -> Self {
+        Self {
+            runtime,
+            limit,
+            outputs: Vec::new(),
+            in_flight: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Add a manifest that needs no write.
+    pub(crate) fn push_written(&mut self, manifest: ManifestFile) {
+        self.outputs.push(Some(manifest));
+    }
+
+    /// Add a manifest to write, waiting for the oldest write when `limit` are already running.
+    pub(crate) async fn push_write(&mut self, writer: ManifestWriter) -> Result<()> {
+        if self.limit <= 1 {
+            self.outputs.push(Some(writer.write_manifest_file().await?));
+            return Ok(());
+        }
+
+        if self.in_flight.len() >= self.limit {
+            self.finish_oldest_write().await?;
+        }
+
+        let cpu = self.runtime.cpu().clone();
+        let write = self
+            .runtime
+            .io()
+            .spawn(async move {
+                let encoded = cpu.spawn_blocking(move || writer.encode()).await??;
+                encoded.upload().await
+            })
+            .abort_on_drop();
+        self.in_flight.push_back((self.outputs.len(), write));
+        self.outputs.push(None);
+        Ok(())
+    }
+
+    async fn finish_oldest_write(&mut self) -> Result<()> {
+        if let Some((position, write)) = self.in_flight.pop_front() {
+            self.outputs[position] = Some(write.await??);
+        }
+        Ok(())
+    }
+
+    /// Wait for every write and return all manifests in input order.
+    ///
+    /// A failure fails the whole result: a lost rewritten manifest would drop its surviving
+    /// data files, and could let delete cleanup remove delete files that still apply.
+    pub(crate) async fn finish(mut self) -> Result<Vec<ManifestFile>> {
+        while !self.in_flight.is_empty() {
+            self.finish_oldest_write().await?;
+        }
+        self.outputs
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Unexpected,
+                    "Manifest write queue finished with a missing manifest",
+                )
+            })
+    }
+}
+
 pub(crate) struct SnapshotProducer<'a> {
     pub(crate) table: &'a Table,
     snapshot_id: i64,
@@ -165,6 +284,7 @@ pub(crate) struct SnapshotProducer<'a> {
     delete_file_cleanup_min_data_sequence_number: Option<i64>,
     target_branch: String,
     delete_filter_manager: Option<ManifestFilterManager>,
+    manifest_write_concurrency: usize,
 }
 
 impl<'a> SnapshotProducer<'a> {
@@ -207,6 +327,7 @@ impl<'a> SnapshotProducer<'a> {
             delete_file_cleanup_min_data_sequence_number: None,
             target_branch: MAIN_BRANCH.to_string(),
             delete_filter_manager: None,
+            manifest_write_concurrency: 1,
         }
     }
 
@@ -340,28 +461,31 @@ impl<'a> SnapshotProducer<'a> {
                 .to_vec()
         };
         let file_io = self.table.file_io().clone();
+        let runtime = self.table.runtime().clone();
         let concurrency_limit = concurrency_limit.unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(1)
         });
+        let started = std::time::Instant::now();
         let mut manifests = futures::stream::iter(manifest_files)
             .map(|manifest_file| {
-                let file_io = file_io.clone();
-                async move {
-                    let manifest_path = manifest_file.manifest_path.clone();
-                    let manifest = manifest_file.load_manifest(&file_io).await?;
-                    Result::Ok((manifest_path, manifest))
-                }
+                let manifest_path = manifest_file.manifest_path.clone();
+                let load = spawn_load_manifest(&runtime, file_io.clone(), manifest_file);
+                async move { Result::Ok((manifest_path, load.await??)) }
             })
             .buffer_unordered(concurrency_limit);
         let mut duplicate_files = HashSet::new();
         let mut found_deletes = HashSet::new();
         let mut duplicate_deletes = HashSet::new();
         let mut affected_manifests = HashSet::new();
+        let mut manifests_loaded = 0usize;
+        let mut entries_scanned = 0usize;
 
         while let Some(manifest) = manifests.next().await {
             let (manifest_path, manifest) = manifest?;
+            manifests_loaded += 1;
+            entries_scanned += manifest.entries().len();
             let mut manifest_is_affected = false;
             for entry in manifest.entries().iter().filter(|entry| entry.is_alive()) {
                 let identity = data_file_identity(entry.data_file());
@@ -380,6 +504,13 @@ impl<'a> SnapshotProducer<'a> {
                 affected_manifests.insert(manifest_path);
             }
         }
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            manifests_loaded,
+            entries_scanned,
+            affected_manifests = affected_manifests.len(),
+            "Validated data file changes against branch manifests"
+        );
 
         if !duplicate_files.is_empty() {
             let mut paths = duplicate_files
@@ -453,6 +584,7 @@ impl<'a> SnapshotProducer<'a> {
         &self,
         starting_snapshot_id: i64,
         ignore_equality_deletes: bool,
+        concurrency_limit: usize,
     ) -> Result<()> {
         if self.removed_data_files.is_empty() {
             return Ok(());
@@ -535,8 +667,21 @@ impl<'a> SnapshotProducer<'a> {
 
         let mut new_delete_contexts: Vec<DeleteFileContext> = Vec::new();
 
-        for manifest_file in &candidate_manifests {
-            let manifest = manifest_file.load_manifest(self.table.file_io()).await?;
+        // `buffered` keeps manifest order, so the delete index (and which conflicting
+        // delete file an error names) matches the sequential load.
+        let started = std::time::Instant::now();
+        let candidate_count = candidate_manifests.len();
+        let file_io = self.table.file_io().clone();
+        let runtime = self.table.runtime().clone();
+        let mut manifests = futures::stream::iter(candidate_manifests)
+            .map(|manifest_file| {
+                let load = spawn_load_manifest(&runtime, file_io.clone(), manifest_file);
+                async move { load.await? }
+            })
+            .buffered(concurrency_limit.max(1));
+
+        while let Some(manifest) = manifests.next().await {
+            let manifest = manifest?;
             for entry in manifest.entries() {
                 if !entry.is_alive() {
                     continue;
@@ -557,6 +702,12 @@ impl<'a> SnapshotProducer<'a> {
                 });
             }
         }
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            manifests_loaded = candidate_count,
+            new_delete_files = new_delete_contexts.len(),
+            "Validated no new deletes for removed data files"
+        );
 
         let delete_index = if new_delete_contexts.is_empty() {
             None
@@ -834,15 +985,74 @@ impl<'a> SnapshotProducer<'a> {
                 .push(entry);
         }
 
-        let mut manifests = Vec::with_capacity(groups.len());
+        let mut manifests = self.new_manifest_write_queue();
         for ((spec_id, content), entries) in groups {
+            if self.manifest_write_concurrency > 1 && content == ManifestContentType::Data {
+                self.write_rolling_delete_manifests(&mut manifests, spec_id, entries)
+                    .await?;
+                continue;
+            }
+
             let mut writer = self.new_manifest_writer(content, spec_id)?;
             for entry in entries {
                 writer.add_delete_entry(entry)?;
             }
-            manifests.push(writer.write_manifest_file().await?);
+            manifests.push_written(writer.write_manifest_file().await?);
         }
-        Ok(manifests)
+        manifests.finish().await
+    }
+
+    /// Queue `entries` as manifests of about the target manifest size.
+    async fn write_rolling_delete_manifests(
+        &self,
+        manifests: &mut ManifestWriteQueue,
+        spec_id: i32,
+        entries: Vec<ManifestEntry>,
+    ) -> Result<()> {
+        let target_size = self.manifest_target_size_bytes();
+        let mut writer: Option<ManifestWriter> = None;
+        for entry in entries {
+            let current = match &mut writer {
+                Some(current) => current,
+                empty => {
+                    empty.insert(self.new_manifest_writer(ManifestContentType::Data, spec_id)?)
+                }
+            };
+            current.add_delete_entry(entry)?;
+            if current.estimated_manifest_size() >= target_size
+                && let Some(full) = writer.take()
+            {
+                manifests.push_write(full).await?;
+            }
+        }
+        if let Some(last) = writer {
+            manifests.push_write(last).await?;
+        }
+        Ok(())
+    }
+
+    /// Create the queue for this commit's manifest writes.
+    pub(crate) fn new_manifest_write_queue(&self) -> ManifestWriteQueue {
+        let cores = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        ManifestWriteQueue::new(
+            self.table.runtime().clone(),
+            self.manifest_write_concurrency.min(cores),
+        )
+    }
+
+    fn manifest_target_size_bytes(&self) -> u64 {
+        self.snapshot_properties
+            .get(MANIFEST_TARGET_SIZE_BYTES)
+            .or_else(|| {
+                self.table
+                    .metadata()
+                    .properties()
+                    .get(MANIFEST_TARGET_SIZE_BYTES)
+            })
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(MANIFEST_TARGET_SIZE_BYTES_DEFAULT as u64)
     }
 
     pub(crate) async fn prepare_manifests<OP: SnapshotProduceOperation, MP: ManifestProcess>(
@@ -963,9 +1173,7 @@ impl<'a> SnapshotProducer<'a> {
         {
             return Ok(manifests);
         }
-        let target_size = property(MANIFEST_TARGET_SIZE_BYTES)
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(MANIFEST_TARGET_SIZE_BYTES_DEFAULT as u64);
+        let target_size = self.manifest_target_size_bytes();
         let min_count = property(MANIFEST_MIN_MERGE_COUNT)
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(MANIFEST_MIN_MERGE_COUNT_DEFAULT as usize);
@@ -1167,6 +1375,7 @@ impl<'a> SnapshotProducer<'a> {
         summary: Summary,
         manifest_list_attempt: i64,
     ) -> Result<ActionCommit> {
+        validate_replace_records(&summary)?;
         let manifest_list_path = self.generate_manifest_list_file_path(manifest_list_attempt)?;
         let next_seq_num = self.table.metadata().next_sequence_number();
         let first_row_id = self.table.metadata().next_row_id();
@@ -1289,6 +1498,10 @@ impl<'a> SnapshotProducer<'a> {
         self.snapshot_id
     }
 
+    pub(crate) fn set_manifest_write_concurrency(&mut self, concurrency: usize) {
+        self.manifest_write_concurrency = concurrency;
+    }
+
     pub(crate) fn set_manifest_counter(&mut self, manifest_counter: Arc<AtomicU64>) {
         self.manifest_counter = manifest_counter;
     }
@@ -1324,6 +1537,7 @@ impl<'a> SnapshotProducer<'a> {
             ),
         );
         manager.set_load_concurrency(load_concurrency);
+        manager.set_runtime(self.table.runtime().clone());
 
         for file in &self.removed_delete_files {
             manager.delete_file(file.clone())?;
@@ -1375,5 +1589,198 @@ mod tests {
         let bad = Struct::from_iter([Some(Literal::int(1)), None]);
         SnapshotProducer::validate_partition_value(&bad, &partition_type, &partition_spec)
             .unwrap_err();
+    }
+
+    fn queue_test_spec_and_schema() -> (Arc<Schema>, PartitionSpec) {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let spec = PartitionSpec::builder(schema.clone()).build().unwrap();
+        (schema, spec)
+    }
+
+    fn queue_test_writer(io: &crate::io::FileIO, path: &str, data_file: &str) -> ManifestWriter {
+        let (schema, spec) = queue_test_spec_and_schema();
+        let mut writer =
+            ManifestWriterBuilder::new(io.new_output(path).unwrap(), Some(1), schema, spec)
+                .build_v2_data();
+        writer
+            .add_existing_file(
+                crate::spec::DataFileBuilder::default()
+                    .content(DataContentType::Data)
+                    .file_path(data_file.to_string())
+                    .file_format(DataFileFormat::Parquet)
+                    .file_size_in_bytes(100)
+                    .record_count(1)
+                    .partition(Struct::empty())
+                    .partition_spec_id(0)
+                    .build()
+                    .unwrap(),
+                1,
+                1,
+                Some(1),
+            )
+            .unwrap();
+        writer
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_manifest_write_queue_keeps_input_order() {
+        let io = crate::io::FileIO::new_with_memory();
+        for limit in [1, 3, 16] {
+            let mut queue = ManifestWriteQueue::new(Runtime::current(), limit);
+            let mut expected = Vec::new();
+            for i in 0..40 {
+                let path = format!("memory:///queue/{limit}-{i}.avro");
+                if i % 5 == 0 {
+                    let passthrough = queue_test_writer(&io, &path, "a.parquet")
+                        .write_manifest_file()
+                        .await
+                        .unwrap();
+                    queue.push_written(passthrough);
+                } else {
+                    queue
+                        .push_write(queue_test_writer(&io, &path, "a.parquet"))
+                        .await
+                        .unwrap();
+                }
+                expected.push(path);
+            }
+            let paths: Vec<_> = queue
+                .finish()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|manifest| manifest.manifest_path)
+                .collect();
+            assert_eq!(paths, expected);
+        }
+    }
+
+    /// A parent path that is a regular file makes the upload fail. The failure must reach the
+    /// caller at every limit, or the commit would continue without that manifest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_manifest_write_queue_fails_when_any_write_fails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let io = crate::io::FileIO::new_with_fs();
+        for limit in [1, 2, 8] {
+            for failing in [0, 3, 9] {
+                let mut queue = ManifestWriteQueue::new(Runtime::current(), limit);
+                let mut result = Ok(());
+                for i in 0..10 {
+                    let path = if i == failing {
+                        format!("{}/bad-{limit}-{i}.avro", blocker.display())
+                    } else {
+                        format!("{}/ok-{limit}-{failing}-{i}.avro", dir.path().display())
+                    };
+                    let writer = queue_test_writer(&io, &path, "a.parquet");
+                    result = queue.push_write(writer).await;
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                let result = match result {
+                    Ok(()) => queue.finish().await.map(|_| ()),
+                    Err(error) => Err(error),
+                };
+                assert!(
+                    result.is_err(),
+                    "limit {limit}, failing write {failing} must fail"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_rolling_delete_manifests_stay_within_one_partition_spec() {
+        let base = crate::transaction::tests::make_v2_minimal_table();
+        let metadata = base
+            .metadata()
+            .clone()
+            .into_builder(Some(
+                "memory:///rolling/metadata/1.metadata.json".to_string(),
+            ))
+            .set_location("memory:///rolling".to_string())
+            .add_partition_spec(crate::spec::UnboundPartitionSpec::builder().build())
+            .unwrap()
+            .set_properties(HashMap::from([(
+                MANIFEST_TARGET_SIZE_BYTES.to_string(),
+                "1".to_string(),
+            )]))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = base
+            .with_metadata(Arc::new(metadata))
+            .with_metadata_location("memory:///rolling/metadata/1.metadata.json".to_string());
+        let unpartitioned_spec = table
+            .metadata()
+            .partition_specs_iter()
+            .find(|spec| spec.is_unpartitioned())
+            .unwrap()
+            .spec_id();
+        let default_spec = table.metadata().default_partition_spec_id();
+        assert_ne!(unpartitioned_spec, default_spec);
+
+        let entry = |spec_id: i32, partition: Struct, i: usize| {
+            ManifestEntry::builder()
+                .status(ManifestStatus::Existing)
+                .snapshot_id(1)
+                .sequence_number(1)
+                .file_sequence_number(1)
+                .data_file(
+                    crate::spec::DataFileBuilder::default()
+                        .content(DataContentType::Data)
+                        .file_path(format!("memory:///rolling/data/{spec_id}-{i}.parquet"))
+                        .file_format(DataFileFormat::Parquet)
+                        .file_size_in_bytes(100)
+                        .record_count(1)
+                        .partition(partition)
+                        .partition_spec_id(spec_id)
+                        .build()
+                        .unwrap(),
+                )
+                .build()
+        };
+        let mut entries = Vec::new();
+        for i in 0..3 {
+            entries.push(entry(
+                default_spec,
+                Struct::from_iter([Some(Literal::long(i as i64))]),
+                i,
+            ));
+            entries.push(entry(unpartitioned_spec, Struct::empty(), i));
+        }
+
+        let mut producer = SnapshotProducer::new(
+            &table,
+            Uuid::now_v7(),
+            None,
+            HashMap::new(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        producer.set_manifest_write_concurrency(4);
+        let manifests = producer.write_delete_manifests(entries).await.unwrap();
+
+        assert_eq!(manifests.len(), 6);
+        for manifest in manifests {
+            let loaded = manifest.load_manifest(table.file_io()).await.unwrap();
+            assert_eq!(manifest.deleted_files_count, Some(1));
+            assert_eq!(
+                loaded.entries()[0].data_file().partition_spec_id,
+                manifest.partition_spec_id
+            );
+        }
     }
 }

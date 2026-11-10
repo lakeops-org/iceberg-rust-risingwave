@@ -483,11 +483,19 @@ impl TableScan {
 
         let rt = self.runtime.clone();
 
-        // Concurrently load all [`Manifest`]s and stream their [`ManifestEntry`]s
+        // Concurrently load all [`Manifest`]s and stream their [`ManifestEntry`]s. Each load
+        // is spawned as its own task so Avro decoding runs in parallel across runtime workers;
+        // `try_for_each_concurrent` alone polls every load on this task, which serializes
+        // decoding. Loads abort on drop so an early error or a dropped stream cancels them.
+        let rt_loads = rt.clone();
         rt.io().spawn(async move {
             let result = futures::stream::iter(manifest_file_contexts)
-                .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| async move {
-                    ctx.fetch_manifest_and_stream_manifest_entries().await
+                .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| {
+                    let load = rt_loads
+                        .io()
+                        .spawn(ctx.fetch_manifest_and_stream_manifest_entries())
+                        .abort_on_drop();
+                    async move { load.await? }
                 })
                 .await;
 
@@ -3418,6 +3426,63 @@ pub mod tests {
 
         // Assert it finished (didn't timeout)
         assert!(result.is_ok(), "Scan timed out - deadlock detected");
+    }
+
+    /// Manifest loads are spawned on their own tasks; on a multi-threaded runtime the
+    /// planned files (and their attached deletes) must match a one-at-a-time scan, and the
+    /// delete-before-data ordering must still prevent the channel deadlock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_plan_files_spawned_manifest_loads_match_sequential() {
+        async fn plan(table: &Table, concurrency: usize) -> Vec<(String, usize, i64)> {
+            let scan = table
+                .scan()
+                .with_concurrency_limit(concurrency)
+                .build()
+                .unwrap();
+            let tasks = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                scan.plan_files()
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+            })
+            .await
+            .expect("plan_files timed out - deadlock detected");
+            let mut planned: Vec<_> = tasks
+                .iter()
+                .map(|task| {
+                    (
+                        task.data_file_path.clone(),
+                        task.deletes.len(),
+                        task.sequence_number,
+                    )
+                })
+                .collect();
+            planned.sort();
+            planned
+        }
+
+        let mut with_deletes = TableTestFixture::new();
+        with_deletes.setup_deadlock_manifests().await;
+        let mut no_deletes = TableTestFixture::new();
+        no_deletes.setup_manifest_files().await;
+
+        for fixture in [&with_deletes, &no_deletes] {
+            let expected = plan(&fixture.table, 1).await;
+            assert!(!expected.is_empty());
+            for _ in 0..20 {
+                assert_eq!(plan(&fixture.table, 64).await, expected);
+                assert_eq!(plan(&fixture.table, 1).await, expected);
+            }
+        }
+        // The delete manifest in the deadlock fixture must be attached to its data files.
+        assert!(
+            plan(&with_deletes.table, 64)
+                .await
+                .iter()
+                .any(|(_, deletes, _)| *deletes > 0)
+        );
     }
 
     #[tokio::test]

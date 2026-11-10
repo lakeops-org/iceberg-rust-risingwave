@@ -19,6 +19,8 @@ use std::collections::{HashMap, HashSet};
 
 use futures::stream::{self, Stream, StreamExt};
 
+use crate::io::FileIO;
+use crate::runtime::{AbortOnDropHandle, Runtime};
 use crate::spec::{Manifest, ManifestFile, ManifestList, SnapshotRef, TableMetadataRef};
 use crate::table::Table;
 use crate::{Error, ErrorKind, Result};
@@ -78,6 +80,20 @@ pub(crate) fn load_manifests(
         })
         .buffer_unordered(concurrency.max(1))
         .map(|loaded| loaded?)
+}
+
+/// Spawns one manifest load (fetch + Avro decode) as its own task, so callers that
+/// drive many loads through `buffered`/`buffer_unordered` decode in parallel instead of
+/// on the polling task. Awaiting yields `Result<Result<Manifest>>`; flatten with `??`.
+pub(crate) fn spawn_load_manifest(
+    runtime: &Runtime,
+    file_io: FileIO,
+    manifest_file: ManifestFile,
+) -> AbortOnDropHandle<Result<Manifest>> {
+    runtime
+        .io()
+        .spawn(async move { manifest_file.load_manifest(&file_io).await })
+        .abort_on_drop()
 }
 
 pub(crate) async fn for_each_manifest<F>(

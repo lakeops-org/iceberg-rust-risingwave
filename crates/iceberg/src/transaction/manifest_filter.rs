@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures::StreamExt;
 use uuid::Uuid;
 
+use crate::actions::maintenance::spawn_load_manifest;
 use crate::encryption::EncryptionManager;
 use crate::error::Result;
 use crate::io::FileIO;
@@ -32,7 +33,7 @@ use crate::spec::{
 use crate::transaction::snapshot::{
     DataFileIdentity, data_file_identity, format_data_file_identity,
 };
-use crate::{Error, ErrorKind};
+use crate::{Error, ErrorKind, Runtime};
 
 /// Context for creating manifest writers during filtering operations
 pub struct ManifestWriterContext {
@@ -134,6 +135,8 @@ pub struct ManifestFilterManager {
     file_io: FileIO,
     writer_context: ManifestWriterContext,
     load_concurrency: usize,
+    /// When set, manifest loads are spawned on it so decoding runs in parallel.
+    runtime: Option<Runtime>,
 }
 
 impl ManifestFilterManager {
@@ -150,12 +153,17 @@ impl ManifestFilterManager {
             file_io,
             writer_context,
             load_concurrency: 16,
+            runtime: None,
         }
     }
 
     pub(crate) fn set_load_concurrency(&mut self, load_concurrency: usize) {
         assert!(load_concurrency > 0);
         self.load_concurrency = load_concurrency;
+    }
+
+    pub(crate) fn set_runtime(&mut self, runtime: Runtime) {
+        self.runtime = Some(runtime);
     }
 
     /// Set whether to fail if any delete operation is attempted
@@ -246,14 +254,31 @@ impl ManifestFilterManager {
         } else {
             self.load_concurrency
         };
+        let runtime = self.runtime.clone();
+        let started = std::time::Instant::now();
+        let mut manifests_loaded = 0usize;
+        let mut entries_loaded = 0usize;
+        // With a runtime, loads are spawned so decoding runs in parallel. `buffered` is
+        // required either way: a `PendingCache` item resolves from the cache entry that
+        // the earlier `Load` of the same path fills when it is consumed.
         let mut inputs = futures::stream::iter(tasks)
             .map(|task| {
                 let file_io = file_io.clone();
+                let spawned =
+                    match (&task, &runtime) {
+                        (FilterTask::Load(manifest_file), Some(runtime)) => Some(
+                            spawn_load_manifest(runtime, file_io.clone(), manifest_file.clone()),
+                        ),
+                        _ => None,
+                    };
                 async move {
                     match task {
                         FilterTask::Ready(manifest) => Ok::<_, Error>(FilterInput::Ready(manifest)),
                         FilterTask::Load(manifest_file) => {
-                            let manifest = manifest_file.load_manifest(&file_io).await?;
+                            let manifest = match spawned {
+                                Some(load) => load.await??,
+                                None => manifest_file.load_manifest(&file_io).await?,
+                            };
                             Ok::<_, Error>(FilterInput::Loaded(manifest_file, manifest))
                         }
                         FilterTask::PendingCache(path) => {
@@ -269,6 +294,8 @@ impl ManifestFilterManager {
             let filtered_manifest = match input? {
                 FilterInput::Ready(manifest) => manifest,
                 FilterInput::Loaded(manifest_file, manifest) => {
+                    manifests_loaded += 1;
+                    entries_loaded += manifest.entries().len();
                     if !self.can_contain_deleted_files(&manifest_file) {
                         self.filtered_manifests
                             .insert(manifest_file.manifest_path.clone(), manifest_file.clone());
@@ -294,6 +321,13 @@ impl ManifestFilterManager {
             };
             filtered.push(filtered_manifest);
         }
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            manifests = manifest_count,
+            manifests_loaded,
+            entries_loaded,
+            "Filtered delete manifests"
+        );
 
         self.validate_required_deletes(&filtered)?;
         Ok(filtered)
@@ -1437,6 +1471,134 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(input_opens.load(Ordering::SeqCst), 1);
+    }
+
+    /// Writes `count` data manifests (each with one removed and one kept file) into the
+    /// manager's storage and returns them with a duplicate of the first appended, so the
+    /// list exercises both spawned loads and the `PendingCache` path.
+    async fn write_spawn_test_manifests(
+        manager: &mut ManifestFilterManager,
+        schema: &Schema,
+        count: usize,
+    ) -> Vec<ManifestFile> {
+        let mut manifests = Vec::new();
+        for i in 0..count {
+            let removed = create_test_data_file(&format!("memory:///test/removed-{i}.parquet"), 0);
+            manager.delete_file(removed.clone()).unwrap();
+            let path = format!("memory:///test/spawn-source-{i}.avro");
+            write_manifest_with_entries(
+                manager,
+                &path,
+                schema,
+                create_entries_from_files(vec![
+                    create_test_data_file(&format!("memory:///test/kept-{i}.parquet"), 0),
+                    removed,
+                ]),
+                12345,
+            )
+            .await
+            .unwrap();
+            manifests.push(create_manifest_metadata(
+                &path,
+                ManifestContentType::Data,
+                10,
+                12345,
+                (2, 0, 0),
+            ));
+        }
+        manifests.push(manifests[0].clone());
+        manifests
+    }
+
+    /// Filtered output as (path, live entry paths), so runs on separate storages compare.
+    async fn describe_filtered(
+        manager: &ManifestFilterManager,
+        filtered: &[ManifestFile],
+    ) -> Vec<(String, Vec<(String, ManifestStatus)>)> {
+        let mut out = Vec::new();
+        for manifest_file in filtered {
+            let entries = manifest_file
+                .load_manifest(&manager.file_io)
+                .await
+                .unwrap()
+                .entries()
+                .iter()
+                .map(|entry| (entry.data_file().file_path().to_string(), entry.status()))
+                .collect();
+            let name = manifest_file
+                .manifest_path
+                .rsplit('-')
+                .next()
+                .unwrap()
+                .to_string();
+            out.push((name, entries));
+        }
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_filter_manifests_spawned_loads_match_inline_loads() {
+        let schema = create_test_schema();
+
+        let (mut inline, inline_opens) = setup_counting_test_manager();
+        let inline_inputs = write_spawn_test_manifests(&mut inline, &schema, 12).await;
+        inline_opens.store(0, Ordering::SeqCst);
+        let inline_filtered = inline
+            .filter_manifests(&schema, inline_inputs.clone())
+            .await
+            .unwrap();
+        // Read before `describe_filtered`, which opens manifests through the same storage.
+        let inline_open_count = inline_opens.load(Ordering::SeqCst);
+        let inline_description = describe_filtered(&inline, &inline_filtered).await;
+
+        for _ in 0..20 {
+            let (mut spawned, spawned_opens) = setup_counting_test_manager();
+            spawned.set_runtime(Runtime::current());
+            let spawned_inputs = write_spawn_test_manifests(&mut spawned, &schema, 12).await;
+            spawned_opens.store(0, Ordering::SeqCst);
+            let spawned_filtered = spawned
+                .filter_manifests(&schema, spawned_inputs)
+                .await
+                .unwrap();
+
+            // The duplicate path still resolves from the cache: one open per unique path.
+            assert_eq!(spawned_opens.load(Ordering::SeqCst), inline_open_count);
+            assert_eq!(spawned_filtered.len(), inline_filtered.len());
+            assert_eq!(
+                spawned_filtered.last(),
+                spawned_filtered.first(),
+                "duplicate path must reuse the first result"
+            );
+            assert_eq!(
+                describe_filtered(&spawned, &spawned_filtered).await,
+                inline_description
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_filter_manifests_fail_any_delete_matches_with_runtime() {
+        let schema = create_test_schema();
+
+        let (inline, _) = setup_counting_test_manager();
+        let mut inline = inline.fail_any_delete();
+        let inline_inputs = write_spawn_test_manifests(&mut inline, &schema, 4).await;
+        let inline_err = inline
+            .filter_manifests(&schema, inline_inputs)
+            .await
+            .unwrap_err();
+
+        let (spawned, _) = setup_counting_test_manager();
+        let mut spawned = spawned.fail_any_delete();
+        spawned.set_runtime(Runtime::current());
+        let spawned_inputs = write_spawn_test_manifests(&mut spawned, &schema, 4).await;
+        let spawned_err = spawned
+            .filter_manifests(&schema, spawned_inputs)
+            .await
+            .unwrap_err();
+
+        assert_eq!(spawned_err.kind(), inline_err.kind());
+        assert_eq!(spawned_err.message(), inline_err.message());
     }
 
     #[tokio::test]

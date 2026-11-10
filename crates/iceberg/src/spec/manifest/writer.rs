@@ -517,7 +517,13 @@ impl ManifestWriter {
     }
 
     /// Write manifest file and return it.
-    pub async fn write_manifest_file(mut self) -> Result<ManifestFile> {
+    pub async fn write_manifest_file(self) -> Result<ManifestFile> {
+        self.encode()?.upload().await
+    }
+
+    /// Encode the manifest in memory. This is CPU-bound and doesn't touch storage, so callers
+    /// running writes in parallel should keep it off the async runtime's worker threads.
+    pub(crate) fn encode(mut self) -> Result<EncodedManifest> {
         // Create the avro writer
         let partition_type = self
             .metadata
@@ -582,11 +588,8 @@ impl ManifestWriter {
 
         let content = avro_writer.into_inner()?;
         let length = content.len();
-        let mut writer = self.writer_future.await?;
-        writer.write(Bytes::from(content)).await?;
-        writer.close().await?;
 
-        Ok(ManifestFile {
+        let manifest_file = ManifestFile {
             manifest_path: self.location,
             manifest_length: length as i64,
             partition_spec_id: self.metadata.partition_spec.spec_id(),
@@ -605,7 +608,30 @@ impl ManifestWriter {
             partitions: Some(partition_summary),
             key_metadata: self.key_metadata,
             first_row_id: self.first_row_id,
+        };
+
+        Ok(EncodedManifest {
+            writer_future: self.writer_future,
+            content,
+            manifest_file,
         })
+    }
+}
+
+/// A manifest encoded in memory and not yet written to storage.
+pub(crate) struct EncodedManifest {
+    writer_future: WriterFuture,
+    content: Vec<u8>,
+    manifest_file: ManifestFile,
+}
+
+impl EncodedManifest {
+    /// Write the encoded bytes to storage and return the manifest.
+    pub(crate) async fn upload(self) -> Result<ManifestFile> {
+        let mut writer = self.writer_future.await?;
+        writer.write(Bytes::from(self.content)).await?;
+        writer.close().await?;
+        Ok(self.manifest_file)
     }
 }
 

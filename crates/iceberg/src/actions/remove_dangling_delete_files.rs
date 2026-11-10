@@ -357,7 +357,7 @@ mod tests {
 
         let txn = Transaction::new(table);
         let action = txn
-            .rewrite_files()
+            .fast_append()
             .add_data_files(vec![data_file])
             .set_target_branch(MAIN_BRANCH.to_string());
         let txn = action.apply(txn).unwrap();
@@ -419,11 +419,20 @@ mod tests {
         let data_file = builder.build().unwrap();
 
         let txn = Transaction::new(table);
-        let action = txn
-            .rewrite_files()
-            .add_data_files(vec![data_file])
-            .set_target_branch(MAIN_BRANCH.to_string());
-        let txn = action.apply(txn).unwrap();
+        // A rewrite can't add rows, so data files go in with an append.
+        let txn = if content == DataContentType::Data {
+            txn.fast_append()
+                .add_data_files(vec![data_file])
+                .set_target_branch(MAIN_BRANCH.to_string())
+                .apply(txn)
+                .unwrap()
+        } else {
+            txn.rewrite_files()
+                .add_data_files(vec![data_file])
+                .set_target_branch(MAIN_BRANCH.to_string())
+                .apply(txn)
+                .unwrap()
+        };
         txn.commit(catalog.as_ref()).await.unwrap()
     }
 
