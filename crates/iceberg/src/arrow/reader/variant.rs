@@ -692,10 +692,13 @@ fn is_valid_shredded_primitive(primitive: &ParquetType) -> bool {
         ) => true,
         (PhysicalType::BYTE_ARRAY, Some(LogicalType::String)) => true,
         (PhysicalType::FIXED_LEN_BYTE_ARRAY, Some(LogicalType::Uuid)) => {
-            matches!(primitive, ParquetType::PrimitiveType {
-                type_length: 16,
-                ..
-            })
+            matches!(
+                primitive,
+                ParquetType::PrimitiveType {
+                    type_length: 16,
+                    ..
+                }
+            )
         }
         _ => false,
     }
@@ -1100,11 +1103,10 @@ mod tests {
 
         let column = round_trip(&shredded, true).await.unwrap();
         assert_unshredded_storage(&column);
-        assert_eq!(to_json(&column), vec![
-            Some("4".to_string()),
-            Some("null".to_string()),
-            None
-        ]);
+        assert_eq!(
+            to_json(&column),
+            vec![Some("4".to_string()), Some("null".to_string()), None]
+        );
     }
 
     #[tokio::test]
@@ -1167,9 +1169,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(batches[0].num_rows(), 1);
-        assert_eq!(to_json(batches[0].column(1)), vec![Some(
-            r#"{"a":2}"#.to_string()
-        )]);
+        assert_eq!(
+            to_json(batches[0].column(1)),
+            vec![Some(r#"{"a":2}"#.to_string())]
+        );
 
         // Projecting only the other column never touches the variant.
         let batches = read_parquet(&path, variant_schema(), vec![1])
@@ -1244,11 +1247,10 @@ mod tests {
                 14,
             ),
         ]));
-        let batch = RecordBatch::try_new(arrow_schema, vec![
-            Arc::new(structs),
-            Arc::new(lists),
-            Arc::new(maps),
-        ])
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![Arc::new(structs), Arc::new(lists), Arc::new(maps)],
+        )
         .unwrap();
         let dir = TempDir::new().unwrap();
         let path = write_parquet(&dir, &batch);

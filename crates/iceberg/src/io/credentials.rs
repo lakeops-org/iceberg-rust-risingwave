@@ -369,10 +369,13 @@ mod tests {
             .load_credential_with_minimum_validity(path, Duration::from_secs(17))
             .await
             .unwrap();
-        assert_eq!(*provider.0.lock().unwrap(), vec![
-            (path.to_string(), Duration::ZERO),
-            (path.to_string(), Duration::from_secs(17)),
-        ]);
+        assert_eq!(
+            *provider.0.lock().unwrap(),
+            vec![
+                (path.to_string(), Duration::ZERO),
+                (path.to_string(), Duration::from_secs(17)),
+            ]
+        );
     }
 
     #[test]

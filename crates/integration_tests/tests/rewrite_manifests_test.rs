@@ -75,11 +75,14 @@ async fn write_data_file(table: &Table) -> Vec<DataFile> {
     let col1 = StringArray::from(vec![Some("foo"), Some("bar"), None, Some("baz")]);
     let col2 = Int32Array::from(vec![Some(1), Some(2), Some(3), Some(4)]);
     let col3 = BooleanArray::from(vec![Some(true), Some(false), None, Some(false)]);
-    let batch = RecordBatch::try_new(schema.clone(), vec![
-        Arc::new(col1) as ArrayRef,
-        Arc::new(col2) as ArrayRef,
-        Arc::new(col3) as ArrayRef,
-    ])
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(col1) as ArrayRef,
+            Arc::new(col2) as ArrayRef,
+            Arc::new(col3) as ArrayRef,
+        ],
+    )
     .unwrap();
     data_file_writer.write(batch).await.unwrap();
     data_file_writer.close().await.unwrap()
@@ -224,12 +227,15 @@ async fn test_rewrite_manifests_cluster_by() {
 #[tokio::test]
 async fn test_rewrite_manifests_target_size_rollover() {
     const NUM_FILES: usize = 4;
-    let (rest_catalog, table) =
-        create_table_with_manifests_and_properties(NUM_FILES, "t_rwm_rollover", [(
+    let (rest_catalog, table) = create_table_with_manifests_and_properties(
+        NUM_FILES,
+        "t_rwm_rollover",
+        [(
             "commit.manifest.target-size-bytes".to_string(),
             "1".to_string(),
-        )])
-        .await;
+        )],
+    )
+    .await;
 
     // Start with NUM_FILES separate manifests (one per fast_append).
     let snapshot = table.metadata().current_snapshot().unwrap();
@@ -304,12 +310,15 @@ async fn test_rewrite_manifests_target_size_from_snapshot_property() {
     const NUM_FILES: usize = 4;
     // Table property is deliberately huge so, on its own, it would consolidate
     // all entries into a single manifest.
-    let (rest_catalog, table) =
-        create_table_with_manifests_and_properties(NUM_FILES, "t_rwm_snap_target", [(
+    let (rest_catalog, table) = create_table_with_manifests_and_properties(
+        NUM_FILES,
+        "t_rwm_snap_target",
+        [(
             "commit.manifest.target-size-bytes".to_string(),
             "1073741824".to_string(), // 1 GiB
-        )])
-        .await;
+        )],
+    )
+    .await;
 
     let snapshot = table.metadata().current_snapshot().unwrap();
     let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();

@@ -22,7 +22,7 @@ use arrow_array::{Array, ArrayRef, Int64Array, StringArray, StructArray};
 use futures::{StreamExt, TryStreamExt};
 use tokio::sync::oneshot::{Receiver, channel};
 
-use super::delete_filter::{DeleteFilter, EqDelLoadGuard, PosDelLoadAction};
+use super::delete_filter::{DeleteFilter, EqDelLoadGuard, PosDelLoadAction, PosDelLoadGuard};
 use crate::arrow::delete_file_loader::BasicDeleteFileLoader;
 use crate::arrow::scan_metrics::ScanMetrics;
 use crate::arrow::{arrow_primitive_to_literal, arrow_schema_to_schema};
@@ -55,11 +55,11 @@ enum DeleteFileContext {
     ExistingEqDel,
     ExistingPosDel,
     PosDels {
-        file_path: String,
+        load_guard: PosDelLoadGuard,
         stream: ArrowRecordBatchStream,
     },
     DelVec {
-        file_path: String,
+        load_guard: PosDelLoadGuard,
         input_file: InputFile,
         referenced_data_file: Option<String>,
         blob_offset: u64,
@@ -76,7 +76,7 @@ enum DeleteFileContext {
 // results are fully merged into the DeleteFileManager's state
 enum ParsedDeleteFileContext {
     DelVecs {
-        file_path: String,
+        load_guard: PosDelLoadGuard,
         results: HashMap<String, DeleteVector>,
     },
     EqDel,
@@ -222,12 +222,16 @@ impl CachingDeleteFileLoader {
 
                 while let Some(item) = results_stream.next().await {
                     let item = item?;
-                    if let ParsedDeleteFileContext::DelVecs { file_path, results } = item {
+                    if let ParsedDeleteFileContext::DelVecs {
+                        load_guard,
+                        results,
+                    } = item
+                    {
                         for (data_file_path, delete_vector) in results.into_iter() {
                             del_filter.upsert_delete_vector(data_file_path, delete_vector);
                         }
                         // Mark the positional delete file as fully loaded so waiters can proceed
-                        del_filter.finish_pos_del_load(&file_path);
+                        load_guard.finish();
                     }
                 }
 
@@ -255,33 +259,55 @@ impl CachingDeleteFileLoader {
                     PosDelLoadAction::WaitFor(notified) => {
                         // Positional deletes are accessed synchronously by ArrowReader.
                         // We must wait here to ensure the data is ready before returning,
-                        // otherwise ArrowReader might get an empty/partial result.
-                        notified.await;
+                        // otherwise ArrowReader might get an empty/partial result. A failed
+                        // load is surfaced as an error: proceeding would read the data file
+                        // without these deletes.
+                        del_filter
+                            .wait_for_pos_del_load(&load_key, notified)
+                            .await?;
                         Ok(DeleteFileContext::ExistingPosDel)
                     }
-                    PosDelLoadAction::Load => {
+                    PosDelLoadAction::Failed(error) => Err(error),
+                    PosDelLoadAction::Load(load_guard) => {
                         if task.file_format == DataFileFormat::Puffin {
-                            let (blob_offset, blob_length) = Self::puffin_blob_range(task)?;
-                            Ok(DeleteFileContext::DelVec {
-                                file_path: load_key,
-                                input_file: basic_delete_file_loader
-                                    .file_io()
-                                    .new_input(&task.file_path)?,
-                                referenced_data_file: task.referenced_data_file.clone(),
-                                blob_offset,
-                                blob_length,
-                            })
+                            let opened = Self::puffin_blob_range(task).and_then(
+                                |(blob_offset, blob_length)| {
+                                    let input_file = basic_delete_file_loader
+                                        .file_io()
+                                        .new_input(&task.file_path)?;
+                                    Ok((input_file, blob_offset, blob_length))
+                                },
+                            );
+                            match opened {
+                                Ok((input_file, blob_offset, blob_length)) => {
+                                    Ok(DeleteFileContext::DelVec {
+                                        load_guard,
+                                        input_file,
+                                        referenced_data_file: task.referenced_data_file.clone(),
+                                        blob_offset,
+                                        blob_length,
+                                    })
+                                }
+                                Err(error) => {
+                                    load_guard.fail(&error);
+                                    Err(error)
+                                }
+                            }
                         } else {
-                            Ok(DeleteFileContext::PosDels {
-                                file_path: load_key,
-                                stream: basic_delete_file_loader
-                                    .parquet_to_batch_stream(
-                                        &task.file_path,
-                                        task.file_size_in_bytes,
-                                        task.key_metadata.as_deref(),
-                                    )
-                                    .await?,
-                            })
+                            let opened = basic_delete_file_loader
+                                .parquet_to_batch_stream(
+                                    &task.file_path,
+                                    task.file_size_in_bytes,
+                                    task.key_metadata.as_deref(),
+                                )
+                                .await;
+                            match opened {
+                                Ok(stream) => Ok(DeleteFileContext::PosDels { load_guard, stream }),
+                                Err(error) => {
+                                    load_guard.fail(&error);
+                                    Err(error)
+                                }
+                            }
                         }
                     }
                 }
@@ -410,31 +436,42 @@ impl CachingDeleteFileLoader {
         match ctx {
             DeleteFileContext::ExistingEqDel => Ok(ParsedDeleteFileContext::EqDel),
             DeleteFileContext::ExistingPosDel => Ok(ParsedDeleteFileContext::ExistingPosDel),
-            DeleteFileContext::PosDels { file_path, stream } => {
-                let del_vecs = Self::parse_positional_deletes_record_batch_stream(stream).await?;
-                Ok(ParsedDeleteFileContext::DelVecs {
-                    file_path,
-                    results: del_vecs,
-                })
+            DeleteFileContext::PosDels { load_guard, stream } => {
+                match Self::parse_positional_deletes_record_batch_stream(stream).await {
+                    Ok(results) => Ok(ParsedDeleteFileContext::DelVecs {
+                        load_guard,
+                        results,
+                    }),
+                    Err(error) => {
+                        load_guard.fail(&error);
+                        Err(error)
+                    }
+                }
             }
             DeleteFileContext::DelVec {
-                file_path,
+                load_guard,
                 input_file,
                 referenced_data_file,
                 blob_offset,
                 blob_length,
             } => {
-                let del_vecs = Self::parse_delete_vector_puffin(
+                let parsed = Self::parse_delete_vector_puffin(
                     input_file,
                     referenced_data_file,
                     blob_offset,
                     blob_length,
                 )
-                .await?;
-                Ok(ParsedDeleteFileContext::DelVecs {
-                    file_path,
-                    results: del_vecs,
-                })
+                .await;
+                match parsed {
+                    Ok(results) => Ok(ParsedDeleteFileContext::DelVecs {
+                        load_guard,
+                        results,
+                    }),
+                    Err(error) => {
+                        load_guard.fail(&error);
+                        Err(error)
+                    }
+                }
             }
             DeleteFileContext::FreshEqDel {
                 batch_stream,
@@ -908,11 +945,11 @@ mod tests {
             true,
             "3",
         )]));
-        let batch =
-            RecordBatch::try_new(schema, vec![
-                Arc::new(StringArray::from(vec![Some("INACTIVE")])) as ArrayRef,
-            ])
-            .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec![Some("INACTIVE")])) as ArrayRef],
+        )
+        .unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
         let predicate = CachingDeleteFileLoader::parse_equality_deletes_record_batch_stream(
@@ -938,9 +975,10 @@ mod tests {
             true,
             "3",
         )]));
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![
-            None as Option<&str>,
-        ])) as ArrayRef])
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec![None as Option<&str>])) as ArrayRef],
+        )
         .unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
@@ -962,10 +1000,13 @@ mod tests {
             simple_field("id", DataType::Int64, true, "1"),
             simple_field("status", DataType::Utf8, true, "3"),
         ]));
-        let batch = RecordBatch::try_new(schema, vec![
-            Arc::new(Int64Array::from(vec![1])) as ArrayRef,
-            Arc::new(StringArray::from(vec![Some("X")])) as ArrayRef,
-        ])
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("X")])) as ArrayRef,
+            ],
+        )
         .unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
@@ -992,10 +1033,10 @@ mod tests {
             true,
             "3",
         )]));
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![
-            Some("A"),
-            Some("B"),
-        ])) as ArrayRef])
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec![Some("A"), Some("B")])) as ArrayRef],
+        )
         .unwrap();
         let stream: ArrowRecordBatchStream = futures::stream::iter(vec![Ok(batch)]).boxed();
 
@@ -1183,9 +1224,10 @@ mod tests {
             Arc::new(arrow_schema::Schema::new(fields))
         };
 
-        let equality_deletes_to_write = RecordBatch::try_new(equality_delete_schema.clone(), vec![
-            col_y, col_z, col_a, col_s, col_b,
-        ])
+        let equality_deletes_to_write = RecordBatch::try_new(
+            equality_delete_schema.clone(),
+            vec![col_y, col_z, col_a, col_s, col_b],
+        )
         .unwrap();
 
         let path = format!("{}/equality-deletes-1.parquet", &table_location);
@@ -1211,6 +1253,73 @@ mod tests {
         writer.close().unwrap();
 
         path
+    }
+
+    #[tokio::test]
+    async fn test_failed_positional_delete_load_never_strands_other_loads() {
+        let tmp_dir = TempDir::new().unwrap();
+        let table_location = tmp_dir.path();
+        let file_io = FileIO::new_with_fs();
+        let delete_file_loader =
+            CachingDeleteFileLoader::new(file_io.clone(), 10, Runtime::current());
+        let file_scan_tasks = setup(table_location);
+        let schema = file_scan_tasks[0].schema_ref();
+
+        let valid: Vec<_> = file_scan_tasks[0]
+            .deletes
+            .iter()
+            .filter(|d| d.file_type == DataContentType::PositionDeletes)
+            .cloned()
+            .collect();
+        assert!(!valid.is_empty());
+        let missing: Arc<FileScanTaskDeleteFile> = FileScanTaskDeleteFile::builder()
+            .with_file_path(format!(
+                "{}/missing-pos-del.parquet",
+                table_location.display()
+            ))
+            .with_file_size_in_bytes(1024)
+            .with_file_type(DataContentType::PositionDeletes)
+            .with_partition_spec_id(0)
+            .build()
+            .into();
+
+        // A load whose delete files include an unreadable one fails; it neither hangs nor
+        // leaves the readable files it may have claimed stuck in `Loading`.
+        let mut with_missing = vec![Arc::clone(&missing)];
+        with_missing.extend(valid.iter().cloned());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            delete_file_loader.load_deletes(&with_missing, schema.clone()),
+        )
+        .await
+        .expect("load with an unreadable positional delete file hung")
+        .expect("delete loader task ended without a result")
+        .expect_err("an unreadable positional delete file must fail the load");
+
+        // A later load of the readable files on the same (shared) loader completes and
+        // applies every one of their deletes.
+        let delete_filter = tokio::time::timeout(
+            Duration::from_secs(5),
+            delete_file_loader.load_deletes(&valid, schema.clone()),
+        )
+        .await
+        .expect("load after a failed load hung on a stranded claim")
+        .expect("delete loader task ended without a result")
+        .expect("readable positional delete files must load");
+        let result = delete_filter
+            .get_delete_vector(&file_scan_tasks[0])
+            .unwrap();
+        assert_eq!(result.lock().unwrap().len(), 12);
+
+        // The unreadable file keeps failing fast instead of hanging later callers.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            delete_file_loader.load_deletes(&[missing], schema),
+        )
+        .await
+        .expect("retrying an unreadable positional delete file hung")
+        .expect("delete loader task ended without a result")
+        .expect_err("an unreadable positional delete file must keep failing");
     }
 
     #[tokio::test]
@@ -1305,9 +1414,10 @@ mod tests {
         let first = filter.get_delete_vector_for_path("data-a.parquet").unwrap();
         let second = filter.get_delete_vector_for_path("data-b.parquet").unwrap();
         assert_eq!(first.lock().unwrap().iter().collect::<Vec<_>>(), vec![1, 3]);
-        assert_eq!(second.lock().unwrap().iter().collect::<Vec<_>>(), vec![
-            2, 8
-        ]);
+        assert_eq!(
+            second.lock().unwrap().iter().collect::<Vec<_>>(),
+            vec![2, 8]
+        );
     }
 
     #[tokio::test]
@@ -1511,12 +1621,11 @@ mod tests {
         let file_path_col = Arc::new(StringArray::from_iter_values(&file_path_values));
         let pos_col = Arc::new(Int64Array::from_iter_values(vec![0i64, 1, 2, 3]));
 
-        let positional_deletes_to_write =
-            RecordBatch::try_new(positional_delete_schema.clone(), vec![
-                file_path_col,
-                pos_col,
-            ])
-            .unwrap();
+        let positional_deletes_to_write = RecordBatch::try_new(
+            positional_delete_schema.clone(),
+            vec![file_path_col, pos_col],
+        )
+        .unwrap();
 
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)

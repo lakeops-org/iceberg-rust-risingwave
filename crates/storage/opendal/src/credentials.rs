@@ -57,7 +57,9 @@ impl<F> std::fmt::Debug for TestCredentialProvider<F> {
 
 #[cfg(test)]
 pub(super) fn test_provider<F>(load: F) -> TestCredentialProvider<F>
-where F: Fn(&str, Duration) -> Result<StorageCredential> + Send + Sync {
+where
+    F: Fn(&str, Duration) -> Result<StorageCredential> + Send + Sync,
+{
     TestCredentialProvider {
         load,
         supports: |_| true,
@@ -75,7 +77,8 @@ impl<F> TestCredentialProvider<F> {
 #[cfg(test)]
 #[async_trait]
 impl<F> StorageCredentialProvider for TestCredentialProvider<F>
-where F: Fn(&str, Duration) -> Result<StorageCredential> + Send + Sync
+where
+    F: Fn(&str, Duration) -> Result<StorageCredential> + Send + Sync,
 {
     fn supports_path(&self, path: &str) -> bool {
         (self.supports)(path)

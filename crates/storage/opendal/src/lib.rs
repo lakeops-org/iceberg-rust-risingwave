@@ -190,7 +190,9 @@ impl TryFrom<&StorageConfig> for OpenDalStorageOptions {
 }
 
 fn parse_config<T>(config: &StorageConfig, key: &str) -> Result<Option<T>>
-where T: std::str::FromStr {
+where
+    T: std::str::FromStr,
+{
     config
         .get(key)
         .map(|value| {
@@ -2481,10 +2483,13 @@ mod tests {
             .cloned()
             .collect();
         deletes.sort();
-        assert_eq!(deletes, vec![
-            "DELETE /core.windows.net/myfs/dir/f0.parquet HTTP/1.1".to_string(),
-            "DELETE /core.windows.net/myfs/dir/f1.parquet HTTP/1.1".to_string(),
-        ]);
+        assert_eq!(
+            deletes,
+            vec![
+                "DELETE /core.windows.net/myfs/dir/f0.parquet HTTP/1.1".to_string(),
+                "DELETE /core.windows.net/myfs/dir/f1.parquet HTTP/1.1".to_string(),
+            ]
+        );
 
         let listed: Vec<String> = RuntimeStorage::new(storage.clone())
             .list_with_options(dir, false, &options, None)

@@ -294,6 +294,10 @@ impl DataFile {
     pub fn referenced_data_file(&self) -> Option<String> {
         self.referenced_data_file.clone()
     }
+    /// Borrowing variant of [`Self::referenced_data_file`] for hot paths that only compare it.
+    pub fn referenced_data_file_ref(&self) -> Option<&str> {
+        self.referenced_data_file.as_deref()
+    }
     /// Get the partition spec id of the data file.
     pub fn partition_spec_id(&self) -> i32 {
         self.partition_spec_id

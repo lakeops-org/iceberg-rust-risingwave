@@ -257,12 +257,13 @@ impl TransactionAction for RemoveDanglingDeleteFilesCommit {
         let Some(snapshot) = table.metadata().snapshot_for_ref(&self.branch) else {
             // The branch was removed concurrently; nothing left to clean up.
             self.removed_count.store(0, Ordering::SeqCst);
-            return Ok(ActionCommit::new(vec![], vec![
-                TableRequirement::RefSnapshotIdMatch {
+            return Ok(ActionCommit::new(
+                vec![],
+                vec![TableRequirement::RefSnapshotIdMatch {
                     r#ref: self.branch.clone(),
                     snapshot_id: None,
-                },
-            ]));
+                }],
+            ));
         };
 
         let (prescan_snapshot_id, prescan_dangling) = &self.prescan;
@@ -276,12 +277,13 @@ impl TransactionAction for RemoveDanglingDeleteFilesCommit {
         if dangling.is_empty() {
             // The rescan found nothing: commit no updates, only pin the branch
             // to the snapshot that was just checked.
-            return Ok(ActionCommit::new(vec![], vec![
-                TableRequirement::RefSnapshotIdMatch {
+            return Ok(ActionCommit::new(
+                vec![],
+                vec![TableRequirement::RefSnapshotIdMatch {
                     r#ref: self.branch.clone(),
                     snapshot_id: Some(snapshot.snapshot_id()),
-                },
-            ]));
+                }],
+            ));
         }
 
         let rewrite = RewriteFilesAction::new()

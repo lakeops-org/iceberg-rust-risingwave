@@ -248,10 +248,13 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        assert_eq!(dry_run, vec![OrphanFile {
-            path: orphan_file.to_string(),
-            size_bytes: 4,
-        }]);
+        assert_eq!(
+            dry_run,
+            vec![OrphanFile {
+                path: orphan_file.to_string(),
+                size_bytes: 4,
+            }]
+        );
         assert!(table.file_io().exists(orphan_file).await.unwrap());
 
         let deleted = RemoveOrphanFilesAction::new(table.clone())
@@ -259,10 +262,13 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        assert_eq!(deleted, vec![OrphanFile {
-            path: orphan_file.to_string(),
-            size_bytes: 4,
-        }]);
+        assert_eq!(
+            deleted,
+            vec![OrphanFile {
+                path: orphan_file.to_string(),
+                size_bytes: 4,
+            }]
+        );
         assert!(!table.file_io().exists(orphan_file).await.unwrap());
         assert!(table.file_io().exists(metadata_file).await.unwrap());
         assert!(table.file_io().exists(outside_file).await.unwrap());

@@ -24,10 +24,10 @@ use futures::StreamExt;
 use uuid::Uuid;
 
 use crate::actions::maintenance::spawn_load_manifest;
-use crate::delete_file_index::PopulatedDeleteFileIndex;
+// use crate::delete_file_index::PopulatedDeleteFileIndex; // only the commented-out validate_no_new_deletes_for_data_files used it
 use crate::error::Result;
 use crate::runtime::{AbortOnDropHandle, Runtime};
-use crate::scan::DeleteFileContext;
+// use crate::scan::DeleteFileContext; // only the commented-out validate_no_new_deletes_for_data_files used it
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType,
     ManifestEntry, ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter,
@@ -35,13 +35,17 @@ use crate::spec::{
     SnapshotRetention, SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties,
     Transform, UNASSIGNED_SEQUENCE_NUMBER, update_snapshot_summaries,
 };
+// TEMPORARY (LAK-409): see `reconcile_summary_totals_temporary`.
+use crate::spec::{
+    LiveSummaryTotals, apply_live_summary_totals, summary_totals_match_manifest_list,
+};
 use crate::table::Table;
 use crate::transaction::{
     ActionCommit, MANIFEST_MERGE_ENABLED, MANIFEST_MIN_MERGE_COUNT,
     MANIFEST_MIN_MERGE_COUNT_DEFAULT, MANIFEST_TARGET_SIZE_BYTES,
     MANIFEST_TARGET_SIZE_BYTES_DEFAULT, ManifestFilterManager, ManifestWriterContext,
 };
-use crate::util::snapshot::ancestors_between;
+// use crate::util::snapshot::ancestors_between; // only the commented-out validate_no_new_deletes_for_data_files used it
 use crate::{Error, ErrorKind, TableRequirement, TableUpdate};
 
 pub(crate) type DataFileIdentity = (String, Option<i64>, Option<i64>);
@@ -63,9 +67,11 @@ pub(crate) fn format_data_file_identity(identity: &DataFileIdentity) -> String {
     }
 }
 
-/// [`Error::context`] key tagging errors raised by
-/// [`SnapshotProducer::validate_no_new_deletes_for_data_files`] (the
-/// apache/iceberg#2308 guard) — set on both the "found a new conflicting
+/// [`Error::context`] key that tagged errors raised by
+/// `SnapshotProducer::validate_no_new_deletes_for_data_files` (now commented out; the ported
+/// `ReplaceFilesAction` validation raises `PreconditionFailed` with
+/// [`crate::transaction::CONFLICTING_DATA_FILE_CONTEXT_KEY`] instead). It was the
+/// apache/iceberg#2308 guard — set on both the "found a new conflicting
 /// delete" and "broken ancestry" cases. Callers that want to treat this
 /// specific conflict differently from other `DataInvalid` errors (e.g. not
 /// retrying it, since retrying with the same input can't change the
@@ -551,212 +557,217 @@ impl<'a> SnapshotProducer<'a> {
         Ok(affected_manifests)
     }
 
-    /// Validates that no new delete file has been added, since
-    /// `starting_snapshot_id`, for any data file this commit is removing.
-    ///
-    /// Ports Java's `MergingSnapshotProducer.validateNoNewDeletesForDataFiles`
-    /// (wired via `RewriteFiles.validateFromSnapshot`, added by apache/iceberg
-    /// PR #2865 to fix apache/iceberg#2308). Without this, a rewrite/compaction
-    /// commit that plans against a stale read of a data file's deletes can
-    /// have its output committed *after* a concurrent writer (e.g. a CDC/
-    /// upsert connector) adds a new delete against that same file — and
-    /// because the file is being removed, dangling-delete cleanup would
-    /// otherwise drop that new delete with no notion of when it was added,
-    /// silently resurrecting the rows it deletes.
-    ///
-    /// `ignore_equality_deletes` should be `true` exactly when the caller also
-    /// stamps new data files with the starting snapshot's sequence number
-    /// (`set_new_data_file_sequence_number`) — that stamp keeps newer equality
-    /// deletes correctly applicable to the rewritten output, so new equality
-    /// deletes don't need to block the commit. Position deletes/deletion
-    /// vectors reference a file path that stops existing after the rewrite,
-    /// so they can never be safely ignored — checked unconditionally.
-    pub(crate) async fn validate_no_new_deletes_for_data_files(
-        &self,
-        starting_snapshot_id: i64,
-        ignore_equality_deletes: bool,
-        concurrency_limit: usize,
-    ) -> Result<()> {
-        if self.removed_data_files.is_empty() {
-            return Ok(());
-        }
-
-        if self.table.metadata().format_version() < FormatVersion::V2 {
-            return Ok(());
-        }
-
-        let metadata_ref = self.table.metadata_ref();
-
-        let Some(branch_snapshot) = metadata_ref.snapshot_for_ref(&self.target_branch) else {
-            return Ok(());
-        };
-        let branch_snapshot = branch_snapshot.clone();
-
-        if branch_snapshot.snapshot_id() == starting_snapshot_id {
-            return Ok(());
-        }
-
-        let starting_sequence_number = match metadata_ref.snapshot_by_id(starting_snapshot_id) {
-            Some(snapshot) => snapshot.sequence_number(),
-            None => {
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    format!(
-                        "Cannot validate against snapshot {starting_snapshot_id}: it is not present in the table metadata."
-                    ),
-                )
-                .with_context(
-                    CONCURRENT_DELETE_CONFLICT_CONTEXT_KEY,
-                    CONCURRENT_DELETE_CONFLICT_CONTEXT_VALUE,
-                ));
-            }
-        };
-
-        let mut last_snapshot = None;
-        for snapshot in ancestors_between(
-            &metadata_ref,
-            branch_snapshot.snapshot_id(),
-            Some(starting_snapshot_id),
-        ) {
-            last_snapshot = Some(snapshot);
-        }
-        let history_intact = match &last_snapshot {
-            None => true,
-            Some(snapshot) => snapshot.parent_snapshot_id() == Some(starting_snapshot_id),
-        };
-        if !history_intact {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                format!(
-                    "Cannot determine history between starting snapshot {starting_snapshot_id} and branch tip {}: starting snapshot is no longer an ancestor of the branch (it may have expired)",
-                    branch_snapshot.snapshot_id()
-                ),
-            )
-            .with_context(
-                CONCURRENT_DELETE_CONFLICT_CONTEXT_KEY,
-                CONCURRENT_DELETE_CONFLICT_CONTEXT_VALUE,
-            ));
-        }
-
-        let manifest_list = self
-            .table
-            .manifest_list_reader(&branch_snapshot)
-            .load()
-            .await?;
-        let mut candidate_manifests = Vec::new();
-        for manifest in manifest_list.entries() {
-            if manifest.content == ManifestContentType::Deletes
-                && manifest.sequence_number > starting_sequence_number
-            {
-                candidate_manifests.push(manifest.clone());
-            }
-        }
-
-        if candidate_manifests.is_empty() {
-            return Ok(());
-        }
-
-        let mut new_delete_contexts: Vec<DeleteFileContext> = Vec::new();
-
-        // `buffered` keeps manifest order, so the delete index (and which conflicting
-        // delete file an error names) matches the sequential load.
-        let started = std::time::Instant::now();
-        let candidate_count = candidate_manifests.len();
-        let file_io = self.table.file_io().clone();
-        let runtime = self.table.runtime().clone();
-        let mut manifests = futures::stream::iter(candidate_manifests)
-            .map(|manifest_file| {
-                let load = spawn_load_manifest(&runtime, file_io.clone(), manifest_file);
-                async move { load.await? }
-            })
-            .buffered(concurrency_limit.max(1));
-
-        while let Some(manifest) = manifests.next().await {
-            let manifest = manifest?;
-            for entry in manifest.entries() {
-                if !entry.is_alive() {
-                    continue;
-                }
-                let Some(seq) = entry.sequence_number() else {
-                    continue;
-                };
-                if seq <= starting_sequence_number {
-                    continue;
-                }
-                if entry.content_type() == DataContentType::Data {
-                    continue;
-                }
-
-                new_delete_contexts.push(DeleteFileContext {
-                    manifest_entry: entry.clone(),
-                    partition_spec_id: entry.data_file().partition_spec_id(),
-                });
-            }
-        }
-        tracing::info!(
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            manifests_loaded = candidate_count,
-            new_delete_files = new_delete_contexts.len(),
-            "Validated no new deletes for removed data files"
-        );
-
-        let delete_index = if new_delete_contexts.is_empty() {
-            None
-        } else {
-            Some(PopulatedDeleteFileIndex::new(new_delete_contexts))
-        };
-
-        for removed in &self.removed_data_files {
-            let matches = delete_index.as_ref().map_or_else(Vec::new, |index| {
-                index.get_deletes_for_data_file(removed, Some(starting_sequence_number))
-            });
-
-            if matches.is_empty() {
-                continue;
-            }
-
-            if ignore_equality_deletes {
-                let Some(conflicting) = matches
-                    .iter()
-                    .find(|task| task.file_type == DataContentType::PositionDeletes)
-                else {
-                    continue;
-                };
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    format!(
-                        "Cannot commit: found new position delete file {} for data file {} that \
-                         this operation removes, added after snapshot {starting_snapshot_id}. \
-                         Retry against the current snapshot so the new deletes are applied.",
-                        conflicting.file_path,
-                        removed.file_path(),
-                    ),
-                )
-                .with_context(
-                    CONCURRENT_DELETE_CONFLICT_CONTEXT_KEY,
-                    CONCURRENT_DELETE_CONFLICT_CONTEXT_VALUE,
-                ));
-            } else {
-                let conflicting = &matches[0];
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    format!(
-                        "Cannot commit: found new delete file {} for data file {} that this \
-                         operation removes, added after snapshot {starting_snapshot_id}. Retry \
-                         against the current snapshot so the new deletes are applied.",
-                        conflicting.file_path,
-                        removed.file_path(),
-                    ),
-                )
-                .with_context(
-                    CONCURRENT_DELETE_CONFLICT_CONTEXT_KEY,
-                    CONCURRENT_DELETE_CONFLICT_CONTEXT_VALUE,
-                ));
-            }
-        }
-
-        Ok(())
-    }
+    // Replaced by `ReplaceFilesAction::validate_no_new_deletes_for_replaced_files` (replace_files.rs),
+    // ported from risingwavelabs/iceberg-rust. Kept for reference; not compiled.
+    // /// Validates that no new delete file has been added, since
+    // /// `starting_snapshot_id`, for any data file this commit is removing.
+    // ///
+    // /// Ports Java's `MergingSnapshotProducer.validateNoNewDeletesForDataFiles`
+    // /// (wired via `RewriteFiles.validateFromSnapshot`, added by apache/iceberg
+    // /// PR #2865 to fix apache/iceberg#2308). Without this, a rewrite/compaction
+    // /// commit that plans against a stale read of a data file's deletes can
+    // /// have its output committed *after* a concurrent writer (e.g. a CDC/
+    // /// upsert connector) adds a new delete against that same file — and
+    // /// because the file is being removed, dangling-delete cleanup would
+    // /// otherwise drop that new delete with no notion of when it was added,
+    // /// silently resurrecting the rows it deletes.
+    // ///
+    // /// `ignore_equality_deletes` should be `true` exactly when the caller also
+    // /// stamps new data files with the starting snapshot's sequence number
+    // /// (`set_new_data_file_sequence_number`) — that stamp keeps newer equality
+    // /// deletes correctly applicable to the rewritten output, so new equality
+    // /// deletes don't need to block the commit. Position deletes/deletion
+    // /// vectors reference a file path that stops existing after the rewrite,
+    // /// so they can never be safely ignored — checked unconditionally.
+    // pub(crate) async fn validate_no_new_deletes_for_data_files(
+    //     &self,
+    //     starting_snapshot_id: i64,
+    //     ignore_equality_deletes: bool,
+    //     concurrency_limit: usize,
+    // ) -> Result<()> {
+    //     if self.removed_data_files.is_empty() {
+    //         return Ok(());
+    //     }
+    //
+    //     if self.table.metadata().format_version() < FormatVersion::V2 {
+    //         return Ok(());
+    //     }
+    //
+    //     let metadata_ref = self.table.metadata_ref();
+    //
+    //     let Some(branch_snapshot) = metadata_ref.snapshot_for_ref(&self.target_branch) else {
+    //         return Ok(());
+    //     };
+    //     let branch_snapshot = branch_snapshot.clone();
+    //
+    //     if branch_snapshot.snapshot_id() == starting_snapshot_id {
+    //         return Ok(());
+    //     }
+    //
+    //     let starting_sequence_number = match metadata_ref.snapshot_by_id(starting_snapshot_id) {
+    //         Some(snapshot) => snapshot.sequence_number(),
+    //         None => {
+    //             return Err(Error::new(
+    //                 ErrorKind::DataInvalid,
+    //                 format!(
+    //                     "Cannot validate against snapshot {starting_snapshot_id}: it is not present in the table metadata."
+    //                 ),
+    //             )
+    //             .with_context(
+    //                 CONCURRENT_DELETE_CONFLICT_CONTEXT_KEY,
+    //                 CONCURRENT_DELETE_CONFLICT_CONTEXT_VALUE,
+    //             ));
+    //         }
+    //     };
+    //
+    //     let mut last_snapshot = None;
+    //     for snapshot in ancestors_between(
+    //         &metadata_ref,
+    //         branch_snapshot.snapshot_id(),
+    //         Some(starting_snapshot_id),
+    //     ) {
+    //         last_snapshot = Some(snapshot);
+    //     }
+    //     let history_intact = match &last_snapshot {
+    //         None => true,
+    //         Some(snapshot) => snapshot.parent_snapshot_id() == Some(starting_snapshot_id),
+    //     };
+    //     if !history_intact {
+    //         return Err(Error::new(
+    //             ErrorKind::DataInvalid,
+    //             format!(
+    //                 "Cannot determine history between starting snapshot {starting_snapshot_id} and branch tip {}: starting snapshot is no longer an ancestor of the branch (it may have expired)",
+    //                 branch_snapshot.snapshot_id()
+    //             ),
+    //         )
+    //         .with_context(
+    //             CONCURRENT_DELETE_CONFLICT_CONTEXT_KEY,
+    //             CONCURRENT_DELETE_CONFLICT_CONTEXT_VALUE,
+    //         ));
+    //     }
+    //
+    //     let manifest_list = self
+    //         .table
+    //         .manifest_list_reader(&branch_snapshot)
+    //         .load()
+    //         .await?;
+    //     let mut candidate_manifests = Vec::new();
+    //     for manifest in manifest_list.entries() {
+    //         if manifest.content == ManifestContentType::Deletes
+    //             && manifest.sequence_number > starting_sequence_number
+    //         {
+    //             candidate_manifests.push(manifest.clone());
+    //         }
+    //     }
+    //
+    //     if candidate_manifests.is_empty() {
+    //         return Ok(());
+    //     }
+    //
+    //     let mut new_delete_contexts: Vec<DeleteFileContext> = Vec::new();
+    //
+    //     // `buffered` keeps manifest order, so the delete index (and which conflicting
+    //     // delete file an error names) matches the sequential load.
+    //     let started = std::time::Instant::now();
+    //     let candidate_count = candidate_manifests.len();
+    //     let file_io = self.table.file_io().clone();
+    //     let runtime = self.table.runtime().clone();
+    //     let mut manifests = futures::stream::iter(candidate_manifests)
+    //         .map(|manifest_file| {
+    //             let load = spawn_load_manifest(&runtime, file_io.clone(), manifest_file);
+    //             async move { load.await? }
+    //         })
+    //         .buffered(concurrency_limit.max(1));
+    //
+    //     while let Some(manifest) = manifests.next().await {
+    //         let manifest = manifest?;
+    //         for entry in manifest.entries() {
+    //             if !entry.is_alive() {
+    //                 continue;
+    //             }
+    //             let Some(seq) = entry.sequence_number() else {
+    //                 continue;
+    //             };
+    //             if seq <= starting_sequence_number {
+    //                 continue;
+    //             }
+    //             if entry.content_type() == DataContentType::Data {
+    //                 continue;
+    //             }
+    //
+    //             new_delete_contexts.push(DeleteFileContext {
+    //                 manifest_entry: entry.clone(),
+    //                 partition_spec_id: entry.data_file().partition_spec_id(),
+    //             });
+    //         }
+    //     }
+    //     tracing::info!(
+    //         elapsed_ms = started.elapsed().as_millis() as u64,
+    //         manifests_loaded = candidate_count,
+    //         new_delete_files = new_delete_contexts.len(),
+    //         "Validated no new deletes for removed data files"
+    //     );
+    //
+    //     let delete_index = if new_delete_contexts.is_empty() {
+    //         None
+    //     } else {
+    //         Some(PopulatedDeleteFileIndex::new(new_delete_contexts)?)
+    //     };
+    //
+    //     for removed in &self.removed_data_files {
+    //         let matches = match delete_index.as_ref() {
+    //             Some(index) => {
+    //                 index.get_deletes_for_data_file(removed, Some(starting_sequence_number))?
+    //             }
+    //             None => Vec::new(),
+    //         };
+    //
+    //         if matches.is_empty() {
+    //             continue;
+    //         }
+    //
+    //         if ignore_equality_deletes {
+    //             let Some(conflicting) = matches
+    //                 .iter()
+    //                 .find(|task| task.file_type == DataContentType::PositionDeletes)
+    //             else {
+    //                 continue;
+    //             };
+    //             return Err(Error::new(
+    //                 ErrorKind::DataInvalid,
+    //                 format!(
+    //                     "Cannot commit: found new position delete file {} for data file {} that \
+    //                      this operation removes, added after snapshot {starting_snapshot_id}. \
+    //                      Retry against the current snapshot so the new deletes are applied.",
+    //                     conflicting.file_path,
+    //                     removed.file_path(),
+    //                 ),
+    //             )
+    //             .with_context(
+    //                 CONCURRENT_DELETE_CONFLICT_CONTEXT_KEY,
+    //                 CONCURRENT_DELETE_CONFLICT_CONTEXT_VALUE,
+    //             ));
+    //         } else {
+    //             let conflicting = &matches[0];
+    //             return Err(Error::new(
+    //                 ErrorKind::DataInvalid,
+    //                 format!(
+    //                     "Cannot commit: found new delete file {} for data file {} that this \
+    //                      operation removes, added after snapshot {starting_snapshot_id}. Retry \
+    //                      against the current snapshot so the new deletes are applied.",
+    //                     conflicting.file_path,
+    //                     removed.file_path(),
+    //                 ),
+    //             )
+    //             .with_context(
+    //                 CONCURRENT_DELETE_CONFLICT_CONTEXT_KEY,
+    //                 CONCURRENT_DELETE_CONFLICT_CONTEXT_VALUE,
+    //             ));
+    //         }
+    //     }
+    //
+    //     Ok(())
+    // }
 
     pub(crate) fn generate_unique_snapshot_id(table: &Table) -> i64 {
         let generate_random_id = || -> i64 {
@@ -1270,10 +1281,32 @@ impl<'a> SnapshotProducer<'a> {
         Ok(result)
     }
 
-    // Returns a `Summary` of the current snapshot
+    /// Delete files that the delete filter manager dropped from `manifests` on its own, for
+    /// example because they are older than every live data file or reference only a removed
+    /// data file. Delete files this producer removes explicitly are already counted through
+    /// `actual_deleted_entries` (or `removed_delete_files`), so they are left out.
+    pub(crate) fn filtered_delete_files(&self, manifests: &[ManifestFile]) -> Vec<DataFile> {
+        let Some(filter) = &self.delete_filter_manager else {
+            return vec![];
+        };
+        filter
+            .removed_files(manifests)
+            .into_iter()
+            .filter(|file| {
+                !self
+                    .removed_delete_file_identities
+                    .contains(&data_file_identity(file))
+            })
+            .collect()
+    }
+
+    /// Returns a `Summary` of the current snapshot. `filtered_delete_files` are the delete
+    /// files the delete filter manager dropped (see [`Self::filtered_delete_files`]). They are
+    /// counted as removed so the `total-*` delete metrics do not drift upward.
     pub(crate) fn prepare_summary<OP: SnapshotProduceOperation>(
         &self,
         snapshot_produce_operation: &OP,
+        filtered_delete_files: &[DataFile],
     ) -> Result<Summary> {
         let table_metadata = self.table.metadata_ref();
 
@@ -1354,6 +1387,14 @@ impl<'a> SnapshotProducer<'a> {
             }
         }
 
+        for delete_file in filtered_delete_files {
+            summary_collector.remove_file(
+                delete_file,
+                table_metadata.current_schema().clone(),
+                partition_spec(delete_file)?,
+            );
+        }
+
         let previous_snapshot = table_metadata.snapshot_for_ref(&self.target_branch);
 
         // User-supplied snapshot properties are applied first, then the computed
@@ -1401,8 +1442,9 @@ impl<'a> SnapshotProducer<'a> {
         let manifests = self
             .prepare_manifests(&snapshot_produce_operation, &process)
             .await?;
+        let filtered_delete_files = self.filtered_delete_files(&manifests);
         let summary = self
-            .prepare_summary(&snapshot_produce_operation)
+            .prepare_summary(&snapshot_produce_operation, &filtered_delete_files)
             .map_err(|err| {
                 Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.")
                     .with_source(err)
@@ -1412,12 +1454,78 @@ impl<'a> SnapshotProducer<'a> {
     }
 
     /// Finalize an already-prepared set of manifests against the current table state.
+    /// TEMPORARY FIX (LAK-409): remove together with the block marked LAK-409 in
+    /// `spec/snapshot_summary.rs` once every affected table has had a corrected commit.
+    ///
+    /// Commits made before delete files dropped by the delete filter manager were counted left
+    /// `total-delete-files` (and the other delete totals) too high, and each snapshot carries its
+    /// parent's totals forward. This recounts the totals from `manifests`, the manifest list being
+    /// committed, so the next commit to an affected table writes correct ones:
+    ///
+    /// 1. Compare `total-data-files`, `total-delete-files` and `total-records` with the manifest
+    ///    list's counts. No manifest is read; when they match, `summary` is returned unchanged.
+    /// 2. When they differ, read every manifest, recount all six totals from the live entries and
+    ///    write them into the summary, with a warning naming each corrected value.
+    ///
+    /// Failing to read a manifest keeps the incremental totals: this must not fail a commit.
+    async fn reconcile_summary_totals_temporary(
+        &self,
+        mut summary: Summary,
+        manifests: &[ManifestFile],
+    ) -> Summary {
+        if summary_totals_match_manifest_list(&summary, manifests) != Some(false) {
+            return summary;
+        }
+        let file_io = self.table.file_io().clone();
+        let runtime = self.table.runtime().clone();
+        let concurrency = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let mut loads = futures::stream::iter(manifests.iter().cloned())
+            .map(|manifest_file| {
+                let load = spawn_load_manifest(&runtime, file_io.clone(), manifest_file);
+                async move { load.await? }
+            })
+            .buffer_unordered(concurrency);
+        let mut live = LiveSummaryTotals::default();
+        while let Some(manifest) = loads.next().await {
+            match manifest {
+                Ok(manifest) => {
+                    for entry in manifest.entries().iter().filter(|entry| entry.is_alive()) {
+                        live.add_live_file(entry.data_file());
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        table = %self.table.identifier(),
+                        "Snapshot summary totals disagree with the manifest list, but a manifest \
+                         could not be read to recount them; keeping the incremental totals: {err}"
+                    );
+                    return summary;
+                }
+            }
+        }
+        let changed = apply_live_summary_totals(&mut summary, &live);
+        tracing::warn!(
+            table = %self.table.identifier(),
+            snapshot_id = self.snapshot_id,
+            "Corrected snapshot summary totals that disagreed with the table's manifests \
+             (LAK-409): {}",
+            changed.join(", ")
+        );
+        summary
+    }
+
     pub(crate) async fn commit_prepared(
         self,
         manifests: Vec<ManifestFile>,
         summary: Summary,
         manifest_list_attempt: i64,
     ) -> Result<ActionCommit> {
+        // TEMPORARY (LAK-409): remove with `reconcile_summary_totals_temporary`.
+        let summary = self
+            .reconcile_summary_totals_temporary(summary, &manifests)
+            .await;
         validate_replace_records(&summary)?;
         let manifest_list_path = self.generate_manifest_list_file_path(manifest_list_attempt)?;
         let next_seq_num = self.table.metadata().next_sequence_number();
@@ -1499,18 +1607,21 @@ impl<'a> SnapshotProducer<'a> {
             })
             .unwrap_or_default();
 
-        let updates = [encryption_key_updates, vec![
-            TableUpdate::AddSnapshot {
-                snapshot: new_snapshot,
-            },
-            TableUpdate::SetSnapshotRef {
-                ref_name: self.target_branch.clone(),
-                reference: SnapshotReference::new(
-                    self.snapshot_id,
-                    SnapshotRetention::branch(None, None, None),
-                ),
-            },
-        ]]
+        let updates = [
+            encryption_key_updates,
+            vec![
+                TableUpdate::AddSnapshot {
+                    snapshot: new_snapshot,
+                },
+                TableUpdate::SetSnapshotRef {
+                    ref_name: self.target_branch.clone(),
+                    reference: SnapshotReference::new(
+                        self.snapshot_id,
+                        SnapshotRetention::branch(None, None, None),
+                    ),
+                },
+            ],
+        ]
         .concat();
 
         let requirements = vec![

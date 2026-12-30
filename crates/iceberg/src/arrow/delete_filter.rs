@@ -68,6 +68,14 @@ impl EqDelLoadError {
         }
     }
 
+    fn pos_del_cancelled() -> Self {
+        Self {
+            kind: ErrorKind::Unexpected,
+            message: "Positional delete load was cancelled before completion".to_string(),
+            retryable: true,
+        }
+    }
+
     fn into_error(self, file_path: &str) -> Error {
         Error::new(self.kind, self.message)
             .with_context("file_path", file_path)
@@ -85,6 +93,11 @@ enum PosDelState {
     Loading(Arc<Notify>),
     /// The file has been fully loaded and merged into the delete vector map.
     Loaded,
+    /// The load ended without completing (error, cancellation or panic). Nothing from the
+    /// file was merged into the delete vector map, so waiters must fail rather than read a
+    /// map that lacks these deletes. Retryable failures may be reclaimed by
+    /// [`DeleteFilter::try_start_pos_del_load`]; non-retryable failures stay cached.
+    Failed(EqDelLoadError),
 }
 
 #[derive(Debug, Default)]
@@ -137,10 +150,47 @@ impl Drop for EqDelLoadGuard {
     }
 }
 
+/// Ownership of an in-progress positional delete load.
+///
+/// The claimant must call [`Self::finish`] after merging the file's delete vectors, or
+/// [`Self::fail`] on error. If the guard is dropped without either (the load future was
+/// cancelled, an error short-circuited the load stream, or a panic unwound), the file is
+/// marked failed and every waiter is woken, so no task waits forever on a load that will
+/// never finish.
+pub(crate) struct PosDelLoadGuard {
+    filter: DeleteFilter,
+    file_path: String,
+    completed: bool,
+}
+
+impl PosDelLoadGuard {
+    pub(crate) fn finish(mut self) {
+        self.filter.complete_pos_del_load(&self.file_path, None);
+        self.completed = true;
+    }
+
+    pub(crate) fn fail(mut self, error: &Error) {
+        self.filter
+            .complete_pos_del_load(&self.file_path, Some(EqDelLoadError::from_error(error)));
+        self.completed = true;
+    }
+}
+
+impl Drop for PosDelLoadGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+
+        self.filter
+            .complete_pos_del_load(&self.file_path, Some(EqDelLoadError::pos_del_cancelled()));
+    }
+}
+
 /// Action to take when trying to start loading a positional delete file
 pub(crate) enum PosDelLoadAction {
-    /// The file is not loaded, the caller should load it.
-    Load,
+    /// The file is not loaded, the caller should load it and complete the guard.
+    Load(PosDelLoadGuard),
     /// The file is already loaded, nothing to do.
     AlreadyLoaded,
     /// The file is currently being loaded by another task.
@@ -149,6 +199,8 @@ pub(crate) enum PosDelLoadAction {
     /// future is created under the state lock so it cannot miss the loader's
     /// `notify_waiters()` (which stores no permit).
     WaitFor(OwnedNotified),
+    /// An earlier load failed with a non-retryable error.
+    Failed(Error),
 }
 
 impl DeleteFilter {
@@ -212,13 +264,16 @@ impl DeleteFilter {
     pub(crate) fn try_start_pos_del_load(&self, file_path: &str) -> PosDelLoadAction {
         let mut state = self.state.write().unwrap();
 
-        if let Some(state) = state.positional_deletes.get(file_path) {
-            match state {
-                PosDelState::Loaded => return PosDelLoadAction::AlreadyLoaded,
-                PosDelState::Loading(notify) => {
-                    return PosDelLoadAction::WaitFor(notify.clone().notified_owned());
-                }
+        match state.positional_deletes.get(file_path) {
+            Some(PosDelState::Loaded) => return PosDelLoadAction::AlreadyLoaded,
+            Some(PosDelState::Loading(notify)) => {
+                return PosDelLoadAction::WaitFor(notify.clone().notified_owned());
             }
+            Some(PosDelState::Failed(error)) if !error.retryable => {
+                return PosDelLoadAction::Failed(error.clone().into_error(file_path));
+            }
+            // A retryable failure may be reclaimed so that this attempt retries the load.
+            Some(PosDelState::Failed(_)) | None => {}
         }
 
         let notifier = Arc::new(Notify::new());
@@ -226,20 +281,66 @@ impl DeleteFilter {
             .positional_deletes
             .insert(file_path.to_string(), PosDelState::Loading(notifier));
 
-        PosDelLoadAction::Load
+        PosDelLoadAction::Load(PosDelLoadGuard {
+            filter: self.clone(),
+            file_path: file_path.to_string(),
+            completed: false,
+        })
     }
 
-    /// Marks a positional delete file as successfully loaded and notifies any waiting tasks.
-    pub(crate) fn finish_pos_del_load(&self, file_path: &str) {
+    /// Waits for another task's load of a positional delete file and reports its outcome.
+    ///
+    /// `notified` must come from [`PosDelLoadAction::WaitFor`]. Returns `Ok` only once the
+    /// file is `Loaded`, i.e. its delete vectors are merged; a failed load is returned as an
+    /// error so the caller never reads data without these deletes. If a failed load was
+    /// reclaimed by a retry before this waiter observed it, the waiter waits for the retry.
+    pub(crate) async fn wait_for_pos_del_load(
+        &self,
+        file_path: &str,
+        mut notified: OwnedNotified,
+    ) -> Result<()> {
+        loop {
+            notified.await;
+            let state = self.state.read().unwrap();
+            match state.positional_deletes.get(file_path) {
+                Some(PosDelState::Loaded) => return Ok(()),
+                Some(PosDelState::Failed(error)) => {
+                    return Err(error.clone().into_error(file_path));
+                }
+                Some(PosDelState::Loading(notify)) => {
+                    notified = notify.clone().notified_owned();
+                }
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::Unexpected,
+                        "Positional delete load state disappeared while waiting",
+                    )
+                    .with_context("file_path", file_path));
+                }
+            }
+        }
+    }
+
+    /// Records the end of a positional delete load and wakes every waiter.
+    /// `None` marks the file loaded; `Some(error)` marks it failed.
+    fn complete_pos_del_load(&self, file_path: &str, failure: Option<EqDelLoadError>) {
+        // Runs from `PosDelLoadGuard::drop`, so it must not panic on a poisoned lock:
+        // panicking while unwinding would abort the process.
         let notify = {
-            let mut state = self.state.write().unwrap();
-            if let Some(PosDelState::Loading(notify)) = state
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let new_state = match failure {
+                None => PosDelState::Loaded,
+                Some(error) => PosDelState::Failed(error),
+            };
+            match state
                 .positional_deletes
-                .insert(file_path.to_string(), PosDelState::Loaded)
+                .insert(file_path.to_string(), new_state)
             {
-                Some(notify)
-            } else {
-                None
+                Some(PosDelState::Loading(notify)) => Some(notify),
+                _ => None,
             }
         };
 
@@ -248,7 +349,6 @@ impl DeleteFilter {
         }
     }
 
-    /// Retrieve the equality delete predicate for a given eq delete file path
     pub(crate) async fn get_equality_delete_predicate_for_delete_file_path(
         &self,
         file_path: &str,
@@ -416,23 +516,145 @@ pub(crate) mod tests {
         let filter = DeleteFilter::new(Runtime::current());
         let path = "s3://bucket/pos-delete.parquet";
 
-        assert!(matches!(
-            filter.try_start_pos_del_load(path),
-            PosDelLoadAction::Load
-        ));
+        let PosDelLoadAction::Load(load_guard) = filter.try_start_pos_del_load(path) else {
+            panic!("expected Load for an unclaimed file");
+        };
 
         let PosDelLoadAction::WaitFor(notified) = filter.try_start_pos_del_load(path) else {
             panic!("expected WaitFor for an in-progress load");
         };
 
         // Loader completes and signals before the waiter awaits.
-        filter.finish_pos_del_load(path);
+        load_guard.finish();
 
-        let waited = tokio::time::timeout(Duration::from_secs(5), notified).await;
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            filter.wait_for_pos_del_load(path, notified),
+        )
+        .await;
         assert!(
-            waited.is_ok(),
-            "WaitFor future must resolve after finish_pos_del_load"
+            matches!(waited, Ok(Ok(()))),
+            "WaitFor must resolve successfully after the load finishes"
         );
+        assert!(matches!(
+            filter.try_start_pos_del_load(path),
+            PosDelLoadAction::AlreadyLoaded
+        ));
+    }
+
+    fn claim_pos_del(filter: &DeleteFilter, path: &str) -> PosDelLoadGuard {
+        match filter.try_start_pos_del_load(path) {
+            PosDelLoadAction::Load(guard) => guard,
+            _ => panic!("expected Load for {path}"),
+        }
+    }
+
+    fn wait_pos_del(filter: &DeleteFilter, path: &str) -> OwnedNotified {
+        match filter.try_start_pos_del_load(path) {
+            PosDelLoadAction::WaitFor(notified) => notified,
+            _ => panic!("expected WaitFor for {path}"),
+        }
+    }
+
+    // A load that fails wakes every waiter with the load's error instead of leaving them
+    // waiting forever, and a retryable failure can be reclaimed and loaded again.
+    #[tokio::test]
+    async fn test_positional_delete_load_failure_wakes_waiters_and_allows_retry() {
+        let filter = DeleteFilter::default();
+        let path = "s3://bucket/pos-delete.parquet";
+        let load_guard = claim_pos_del(&filter, path);
+        let waiters = [wait_pos_del(&filter, path), wait_pos_del(&filter, path)];
+
+        let load_error =
+            Error::new(ErrorKind::Unexpected, "io timeout reached").with_retryable(true);
+        load_guard.fail(&load_error);
+
+        for notified in waiters {
+            let error = tokio::time::timeout(
+                Duration::from_secs(5),
+                filter.wait_for_pos_del_load(path, notified),
+            )
+            .await
+            .expect("positional delete waiter hung")
+            .expect_err("a failed load must not let waiters read without its deletes");
+            assert_eq!(error.kind(), ErrorKind::Unexpected);
+            assert_eq!(error.message(), "io timeout reached");
+            assert!(error.retryable());
+        }
+
+        claim_pos_del(&filter, path).finish();
+        assert!(matches!(
+            filter.try_start_pos_del_load(path),
+            PosDelLoadAction::AlreadyLoaded
+        ));
+    }
+
+    // A non-retryable failure stays cached: later callers get the original error at once
+    // instead of re-reading a file that cannot be read.
+    #[tokio::test]
+    async fn test_positional_delete_non_retryable_failure_is_cached() {
+        let filter = DeleteFilter::default();
+        let path = "s3://bucket/corrupt.parquet";
+        claim_pos_del(&filter, path).fail(&Error::new(ErrorKind::DataInvalid, "bad footer"));
+
+        let PosDelLoadAction::Failed(error) = filter.try_start_pos_del_load(path) else {
+            panic!("expected the cached failure");
+        };
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert_eq!(error.message(), "bad footer");
+        assert!(!error.retryable());
+    }
+
+    // Dropping the guard without completing it (a cancelled load future, an error that
+    // short-circuited the load stream, or a panic) fails the load and wakes the waiters.
+    #[tokio::test]
+    async fn test_positional_delete_dropped_guard_wakes_waiters() {
+        let filter = DeleteFilter::default();
+        let path = "s3://bucket/pos-delete.parquet";
+        let load_guard = claim_pos_del(&filter, path);
+        let notified = wait_pos_del(&filter, path);
+
+        let loader = tokio::spawn(async move {
+            let _held = load_guard;
+            futures::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        loader.abort();
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            filter.wait_for_pos_del_load(path, notified),
+        )
+        .await
+        .expect("waiter hung after the loading task was cancelled")
+        .expect_err("a cancelled load must surface as an error");
+        assert!(error.retryable(), "a cancelled load may be retried");
+
+        claim_pos_del(&filter, path).finish();
+    }
+
+    // A waiter that wakes after a failed load was already reclaimed by a retry waits for
+    // the retry's outcome instead of failing on the stale failure.
+    #[tokio::test]
+    async fn test_positional_delete_waiter_follows_reclaimed_retry() {
+        let filter = DeleteFilter::default();
+        let path = "s3://bucket/pos-delete.parquet";
+        let first = claim_pos_del(&filter, path);
+        let notified = wait_pos_del(&filter, path);
+
+        first.fail(&Error::new(ErrorKind::Unexpected, "throttled").with_retryable(true));
+        let retry = claim_pos_del(&filter, path);
+
+        let waiter = filter.wait_for_pos_del_load(path, notified);
+        tokio::pin!(waiter);
+        assert!(
+            futures::poll!(&mut waiter).is_pending(),
+            "the waiter must wait for the in-progress retry"
+        );
+
+        retry.finish();
+        let waited = tokio::time::timeout(Duration::from_secs(5), waiter).await;
+        assert!(matches!(waited, Ok(Ok(()))));
     }
 
     #[tokio::test]
@@ -586,12 +808,11 @@ pub(crate) mod tests {
             let pos_vals = pos_values.get(n - 1).unwrap();
             let pos_col = Arc::new(Int64Array::from_iter_values(pos_vals.clone()));
 
-            let positional_deletes_to_write =
-                RecordBatch::try_new(positional_delete_schema.clone(), vec![
-                    file_path_col.clone(),
-                    pos_col.clone(),
-                ])
-                .unwrap();
+            let positional_deletes_to_write = RecordBatch::try_new(
+                positional_delete_schema.clone(),
+                vec![file_path_col.clone(), pos_col.clone()],
+            )
+            .unwrap();
 
             let file = File::create(format!(
                 "{}/pos-del-{}.parquet",

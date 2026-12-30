@@ -37,6 +37,12 @@ use crate::transaction::{ActionCommit, TransactionAction};
 
 const DEFAULT_MANIFEST_LOAD_CONCURRENCY: usize = 16;
 
+/// [`crate::Error::context`] key that a rejected replacement repeats once per replaced data file a
+/// newer row-level delete applies to.
+///
+/// Ported from risingwavelabs/iceberg-rust (b42cf8b2, 4e389b1f).
+pub const CONFLICTING_DATA_FILE_CONTEXT_KEY: &str = "conflicting_data_file";
+
 /// Which snapshot [`Operation`] a file replacement records.
 ///
 /// `rewrite_files` and `overwrite_files` differ only in this value
@@ -408,6 +414,9 @@ struct PreparedRewriteFiles {
     source_manifests: Vec<ManifestFile>,
     output_manifests: Vec<ManifestFile>,
     deleted_entries: Vec<ManifestEntry>,
+    /// Delete files the delete filter manager dropped while producing `output_manifests`,
+    /// kept so a retry that reuses them still counts the removals in its summary.
+    filtered_delete_files: Vec<DataFile>,
     format_version: FormatVersion,
     last_sequence_number: i64,
 }
@@ -818,6 +827,247 @@ impl<M: ReplaceFilesMode> ReplaceFilesAction<M> {
     }
 }
 
+// Concurrent-delete validation, ported from risingwavelabs/iceberg-rust (b42cf8b2, 4e389b1f).
+// It replaces `SnapshotProducer::validate_no_new_deletes_for_data_files` (kept commented out in
+// snapshot.rs), and differs from it in that it:
+// - reports every conflicting data file (`CONFLICTING_DATA_FILE_CONTEXT_KEY`), not the first;
+// - rejects a pinned-sequence rewrite into another partition spec over a new equality delete;
+// - decides equality deletes from sequence numbers, not from whether the sequence is pinned;
+// - accepts an expired starting snapshot that the branch's parent chain still reaches, as Java.
+// Manifest bodies load through `spawn_load_manifest`, as the validation it replaces did.
+
+/// Snapshot ids on the branch after `starting_snapshot_id`, up to and including `head_id`.
+///
+/// Like Java's `validationHistory`, the starting snapshot only needs to be reachable through
+/// parent ids: it may already be expired.
+fn snapshot_ids_after(
+    table: &Table,
+    head_id: i64,
+    starting_snapshot_id: i64,
+) -> Result<HashSet<i64>> {
+    if head_id == starting_snapshot_id {
+        return Ok(HashSet::new());
+    }
+    let ancestors: Vec<(i64, Option<i64>)> =
+        crate::util::snapshot::ancestors_of(&table.metadata_ref(), head_id)
+            .map(|snapshot| (snapshot.snapshot_id(), snapshot.parent_snapshot_id()))
+            .collect();
+    match ancestors
+        .iter()
+        .position(|(_, parent_id)| *parent_id == Some(starting_snapshot_id))
+    {
+        Some(last) => Ok(ancestors[..=last].iter().map(|(id, _)| *id).collect()),
+        None => Err(crate::Error::new(
+            crate::ErrorKind::PreconditionFailed,
+            format!(
+                "Cannot validate replaced files: starting snapshot {starting_snapshot_id} is not \
+                 an ancestor of the target branch head {head_id}"
+            ),
+        )),
+    }
+}
+
+/// Whether `entry` is a live delete that a snapshot after the starting snapshot added with a newer
+/// data sequence number. Like Java, entries that keep an older sequence number (for example from a
+/// rewrite of existing delete files) are not new deletes.
+fn is_new_delete(
+    entry: &ManifestEntry,
+    new_snapshot_ids: &HashSet<i64>,
+    starting_sequence_number: i64,
+) -> bool {
+    entry.is_alive()
+        && entry
+            .snapshot_id()
+            .is_some_and(|id| new_snapshot_ids.contains(&id))
+        && entry
+            .sequence_number()
+            .is_none_or(|sequence_number| sequence_number > starting_sequence_number)
+}
+
+/// Paths of `replaced` data files whose rows `delete` would remove differently once they move to
+/// the `added` data files. Missing or incompatible metrics count as a possible match.
+fn data_files_hit_by_new_delete<'a>(
+    replaced: &'a [DataFile],
+    added: &[DataFile],
+    delete: &ManifestEntry,
+    added_data_sequence_number: i64,
+) -> Vec<&'a str> {
+    let delete_file = delete.data_file();
+    let same_partition = |data_file: &DataFile| {
+        data_file.partition_spec_id == delete_file.partition_spec_id
+            && data_file.partition() == delete_file.partition()
+    };
+    let is_global = delete_file.partition().fields().is_empty();
+    let may_match = |file: &DataFile| {
+        crate::delete_file_index::can_contain_eq_deletes_for_file(file, delete_file)
+    };
+    let applies_to_added_data = delete
+        .sequence_number()
+        .is_some_and(|sequence_number| sequence_number > added_data_sequence_number);
+    let (added_outside_delete_spec, applies_to_some_added_file) = if delete_file.content_type()
+        == DataContentType::EqualityDeletes
+        && applies_to_added_data
+        && !is_global
+    {
+        (
+            added
+                .iter()
+                .any(|file| file.partition_spec_id != delete_file.partition_spec_id),
+            added
+                .iter()
+                .any(|file| same_partition(file) && may_match(file)),
+        )
+    } else {
+        (false, false)
+    };
+    let applies = |data_file: &DataFile| match delete_file.content_type() {
+        // As in Java's `DeleteFileIndex` and iceberg-go: a delete for one file applies to that
+        // path, any other position delete to every data file in its partition, without `file_path`
+        // range pruning. Added files have new paths, so a position delete never moves to them.
+        DataContentType::PositionDeletes => match delete_file.referenced_data_file().or_else(|| {
+            crate::delete_file_index::try_infer_single_referenced_data_file_from_bounds(delete_file)
+        }) {
+            Some(referenced) => referenced == data_file.file_path(),
+            None => same_partition(data_file),
+        },
+        // An equality delete keeps applying to added data with a lower data sequence number. This
+        // gives Java's `ignoreEqualityDeletes` result: no conflict when the added files keep the
+        // starting snapshot's sequence number, a conflict when they get a new one. Unlike Java, a
+        // pinned rewrite into another partition spec conflicts, because the reader matches a
+        // partition-scoped equality delete by spec id: the delete can stop applying to the moved
+        // rows, or start applying to them.
+        DataContentType::EqualityDeletes => {
+            may_match(data_file)
+                && match (applies_to_added_data, is_global) {
+                    (false, true) => true,
+                    (false, false) => same_partition(data_file),
+                    (true, true) => false,
+                    (true, false) => {
+                        (same_partition(data_file) && added_outside_delete_spec)
+                            || (data_file.partition_spec_id != delete_file.partition_spec_id
+                                && applies_to_some_added_file)
+                    }
+                }
+        }
+        DataContentType::Data => false,
+    };
+    replaced
+        .iter()
+        .filter(|data_file| applies(data_file))
+        .map(DataFile::file_path)
+        .collect()
+}
+
+#[allow(private_bounds)]
+impl<M: ReplaceFilesMode> ReplaceFilesAction<M> {
+    /// Fail if a delete added to the target branch after the starting snapshot applies to a
+    /// replaced data file (Java `validateNoNewDeletesForDataFiles`).
+    ///
+    /// Reads only delete manifests in `current_manifests` that were written after the starting
+    /// snapshot: any live delete added later is in one of them, including deletes that a later
+    /// commit carried into a merged manifest as `Existing`.
+    ///
+    /// Fails with a non-retryable [`crate::ErrorKind::PreconditionFailed`] error that repeats
+    /// [`CONFLICTING_DATA_FILE_CONTEXT_KEY`] once per conflicting data file.
+    async fn validate_no_new_deletes_for_replaced_files(
+        &self,
+        table: &Table,
+        current_manifests: &[ManifestFile],
+    ) -> Result<()> {
+        let Some(starting_snapshot_id) = self.validate_from_snapshot_id else {
+            return Ok(());
+        };
+        if self.removed_data_files.is_empty() {
+            return Ok(());
+        }
+        let target_branch = self
+            .target_branch
+            .as_deref()
+            .unwrap_or(crate::spec::MAIN_BRANCH);
+        let Some(head) = table.metadata().snapshot_for_ref(target_branch) else {
+            return Err(crate::Error::new(
+                crate::ErrorKind::PreconditionFailed,
+                format!(
+                    "Cannot validate replaced files: target branch {target_branch} has no snapshot"
+                ),
+            ));
+        };
+        let new_snapshot_ids = snapshot_ids_after(table, head.snapshot_id(), starting_snapshot_id)?;
+        if new_snapshot_ids.is_empty() {
+            return Ok(());
+        }
+
+        let added_data_sequence_number = self
+            .new_data_file_sequence_number
+            .unwrap_or_else(|| table.metadata().next_sequence_number());
+        // An expired starting snapshot counts every entry as new, as in Java.
+        let starting_sequence_number = table
+            .metadata()
+            .snapshot_by_id(starting_snapshot_id)
+            .map_or(0, |snapshot| snapshot.sequence_number());
+        let candidate_manifests: Vec<ManifestFile> = current_manifests
+            .iter()
+            .filter(|manifest| {
+                manifest.content == ManifestContentType::Deletes
+                    && new_snapshot_ids.contains(&manifest.added_snapshot_id)
+                    && (manifest.has_added_files() || manifest.has_existing_files())
+            })
+            .cloned()
+            .collect();
+        let started = std::time::Instant::now();
+        let candidate_count = candidate_manifests.len();
+        let file_io = table.file_io().clone();
+        let runtime = table.runtime().clone();
+        let manifests: Vec<_> = futures::stream::iter(candidate_manifests)
+            .map(|manifest_file| {
+                let load = spawn_load_manifest(&runtime, file_io.clone(), manifest_file);
+                async move { load.await? }
+            })
+            .buffer_unordered(self.manifest_load_concurrency.max(1))
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<_>>()?;
+
+        let conflicting_paths: std::collections::BTreeSet<&str> = manifests
+            .iter()
+            .flat_map(|manifest| manifest.entries())
+            .filter(|entry| is_new_delete(entry, &new_snapshot_ids, starting_sequence_number))
+            .flat_map(|entry| {
+                data_files_hit_by_new_delete(
+                    &self.removed_data_files,
+                    &self.added_data_files,
+                    entry,
+                    added_data_sequence_number,
+                )
+            })
+            .collect();
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            manifests_loaded = candidate_count,
+            conflicting_data_files = conflicting_paths.len(),
+            "Validated no new deletes for replaced data files"
+        );
+        if conflicting_paths.is_empty() {
+            return Ok(());
+        }
+
+        let error = crate::Error::new(
+            crate::ErrorKind::PreconditionFailed,
+            format!(
+                "Cannot commit: row-level deletes added after starting snapshot \
+                 {starting_snapshot_id} apply to {} replaced data files",
+                conflicting_paths.len()
+            ),
+        )
+        .with_retryable(false)
+        .with_context("starting snapshot id", starting_snapshot_id.to_string());
+        Err(conflicting_paths.into_iter().fold(error, |error, path| {
+            error.with_context(CONFLICTING_DATA_FILE_CONTEXT_KEY, path)
+        }))
+    }
+}
+
 impl ReplaceFilesAction<Rewrite> {
     /// Copy the custom summary properties of the target branch head onto the new snapshot.
     ///
@@ -916,13 +1166,19 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
                 snapshot_producer.validate_data_file_changes().await?;
             }
 
-            if let Some(starting_snapshot_id) = self.validate_from_snapshot_id {
-                snapshot_producer
-                    .validate_no_new_deletes_for_data_files(
-                        starting_snapshot_id,
-                        self.new_data_file_sequence_number.is_some(),
-                        self.manifest_load_concurrency,
-                    )
+            // Replaced by the ported `validate_no_new_deletes_for_replaced_files` below.
+            // if let Some(starting_snapshot_id) = self.validate_from_snapshot_id {
+            //     snapshot_producer
+            //         .validate_no_new_deletes_for_data_files(
+            //             starting_snapshot_id,
+            //             self.new_data_file_sequence_number.is_some(),
+            //             self.manifest_load_concurrency,
+            //         )
+            //         .await?;
+            // }
+            if self.validate_from_snapshot_id.is_some() {
+                let current_manifests = self.current_manifests(table).await?;
+                self.validate_no_new_deletes_for_replaced_files(table, &current_manifests)
                     .await?;
             }
 
@@ -963,17 +1219,21 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
         snapshot_producer.validate_added_files(&self.added_data_files)?;
         snapshot_producer.validate_added_files(&self.added_delete_files)?;
 
-        if let Some(starting_snapshot_id) = self.validate_from_snapshot_id {
-            snapshot_producer
-                .validate_no_new_deletes_for_data_files(
-                    starting_snapshot_id,
-                    self.new_data_file_sequence_number.is_some(),
-                    self.manifest_load_concurrency,
-                )
-                .await?;
-        }
+        // Replaced by the ported `validate_no_new_deletes_for_replaced_files` below.
+        // if let Some(starting_snapshot_id) = self.validate_from_snapshot_id {
+        //     snapshot_producer
+        //         .validate_no_new_deletes_for_data_files(
+        //             starting_snapshot_id,
+        //             self.new_data_file_sequence_number.is_some(),
+        //             self.manifest_load_concurrency,
+        //         )
+        //         .await?;
+        // }
 
         let current_manifests = self.current_manifests(table).await?;
+        // Runs on every attempt because each attempt can rebase onto a newer head.
+        self.validate_no_new_deletes_for_replaced_files(table, &current_manifests)
+            .await?;
         let is_retry = prepared.is_some();
 
         if let Some(prepared) = prepared
@@ -983,7 +1243,10 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
         {
             snapshot_producer.set_actual_deleted_entries(prepared.deleted_entries.clone());
             let summary = snapshot_producer
-                .prepare_summary(&ReplaceFilesOperation::<M>::new())
+                .prepare_summary(
+                    &ReplaceFilesOperation::<M>::new(),
+                    &prepared.filtered_delete_files,
+                )
                 .map_err(|err| {
                     crate::Error::new(
                         crate::ErrorKind::Unexpected,
@@ -999,6 +1262,7 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
                     source_manifests: current_manifests,
                     output_manifests: output_manifests.clone(),
                     deleted_entries: prepared.deleted_entries,
+                    filtered_delete_files: prepared.filtered_delete_files,
                     format_version: table.metadata().format_version(),
                     last_sequence_number: table.metadata().last_sequence_number(),
                 });
@@ -1038,12 +1302,14 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
         );
         // Manifests must be prepared before summary because `prepare_summary`
         // requires `actual_deleted_entries` populated by `prepare_manifests` to
-        // accurately record deleted files and row counts (including duplicate entries).
+        // accurately record deleted files and row counts (including duplicate entries),
+        // and the delete files the delete filter manager dropped while producing them.
         let output_manifests = snapshot_producer
             .prepare_manifests(&operation, &DefaultManifestProcess)
             .await?;
+        let filtered_delete_files = snapshot_producer.filtered_delete_files(&output_manifests);
         let summary = snapshot_producer
-            .prepare_summary(&operation)
+            .prepare_summary(&operation, &filtered_delete_files)
             .map_err(|err| {
                 crate::Error::new(
                     crate::ErrorKind::Unexpected,
@@ -1060,6 +1326,7 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
                     .actual_deleted_entries()
                     .map(|e| e.to_vec())
                     .unwrap_or_default(),
+                filtered_delete_files,
                 format_version: table.metadata().format_version(),
                 last_sequence_number: table.metadata().last_sequence_number(),
             });
@@ -1488,22 +1755,25 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(survivors, vec![
-            (
-                "test/merge-retained-1.parquet",
-                ManifestStatus::Existing,
-                Some(101),
-                Some(1),
-                Some(1)
-            ),
-            (
-                "test/merge-retained-2.parquet",
-                ManifestStatus::Existing,
-                Some(102),
-                Some(2),
-                Some(2)
-            ),
-        ]);
+        assert_eq!(
+            survivors,
+            vec![
+                (
+                    "test/merge-retained-1.parquet",
+                    ManifestStatus::Existing,
+                    Some(101),
+                    Some(1),
+                    Some(1)
+                ),
+                (
+                    "test/merge-retained-2.parquet",
+                    ManifestStatus::Existing,
+                    Some(102),
+                    Some(2),
+                    Some(2)
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -1528,12 +1798,14 @@ mod tests {
         let retained = retry_test_data_file("test/retained.parquet");
         let replacement = retry_test_data_file("test/replacement.parquet");
         let original_manifest_path = "memory:///test/location/metadata/original.avro";
-        let original_manifest =
-            write_retry_test_manifest(&base, original_manifest_path, 101, 1, vec![
-                removed.clone(),
-                retained,
-            ])
-            .await;
+        let original_manifest = write_retry_test_manifest(
+            &base,
+            original_manifest_path,
+            101,
+            1,
+            vec![removed.clone(), retained],
+        )
+        .await;
         let snapshot = write_retry_test_snapshot(
             &base,
             "memory:///test/location/metadata/list-101.avro",
@@ -1749,10 +2021,10 @@ mod tests {
             1,
         )
         .await;
-        let snapshot = with_summary_properties(snapshot, [
-            ("writer.watermark", "41"),
-            ("added-equality-deletes", "5"),
-        ]);
+        let snapshot = with_summary_properties(
+            snapshot,
+            [("writer.watermark", "41"), ("added-equality-deletes", "5")],
+        );
         let table_v1 = retry_test_table_at_snapshot(&base, snapshot);
 
         let mut action = Transaction::new(&table_v1)
@@ -1925,18 +2197,24 @@ mod tests {
         let removed = retry_test_data_file("test/fused-removed.parquet");
         let retained = retry_test_data_file("test/fused-retained.parquet");
         let manifest_path = "memory:///test/location/metadata/fused-source.avro";
-        let manifest = write_retry_test_manifest(&base, manifest_path, 112, 1, vec![
-            removed.clone(),
-            retained,
-        ])
+        let manifest = write_retry_test_manifest(
+            &base,
+            manifest_path,
+            112,
+            1,
+            vec![removed.clone(), retained],
+        )
         .await;
         let unaffected_manifest_path =
             "memory:///test/location/metadata/fused-unaffected-source.avro";
-        let unaffected_manifest =
-            write_retry_test_manifest(&base, unaffected_manifest_path, 112, 1, vec![
-                retry_test_data_file("test/fused-unaffected.parquet"),
-            ])
-            .await;
+        let unaffected_manifest = write_retry_test_manifest(
+            &base,
+            unaffected_manifest_path,
+            112,
+            1,
+            vec![retry_test_data_file("test/fused-unaffected.parquet")],
+        )
+        .await;
         let snapshot = write_retry_test_snapshot(
             &base,
             "memory:///test/location/metadata/fused-list.avro",
@@ -2089,12 +2367,14 @@ mod tests {
         let retained = retry_test_data_file("test/transaction-retained.parquet");
         let replacement = retry_test_data_file("test/transaction-replacement.parquet");
         let original_manifest_path = "memory:///test/location/metadata/transaction-original.avro";
-        let original_manifest =
-            write_retry_test_manifest(&base, original_manifest_path, 301, 1, vec![
-                removed.clone(),
-                retained,
-            ])
-            .await;
+        let original_manifest = write_retry_test_manifest(
+            &base,
+            original_manifest_path,
+            301,
+            1,
+            vec![removed.clone(), retained],
+        )
+        .await;
         let snapshot = write_retry_test_snapshot(
             &base,
             "memory:///test/location/metadata/list-301.avro",
@@ -2597,6 +2877,7 @@ mod tests {
             source_manifests: vec![],
             output_manifests: vec![],
             deleted_entries: vec![],
+            filtered_delete_files: vec![],
             format_version: FormatVersion::V2,
             last_sequence_number: 1,
         };
@@ -2800,10 +3081,10 @@ mod tests {
 
         let state = action.state.lock().unwrap();
         let prepared = state.prepared.as_ref().unwrap();
-        assert_eq!(prepared.source_manifests, vec![
-            data_manifest,
-            appended_manifest
-        ]);
+        assert_eq!(
+            prepared.source_manifests,
+            vec![data_manifest, appended_manifest]
+        );
         assert!(
             prepared
                 .output_manifests
@@ -3719,10 +4000,13 @@ mod tests {
         }
         entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
-        assert_eq!(entries, vec![
-            (REMOVED_DELETE_FILE.to_string(), ManifestStatus::Deleted),
-            (RETAINED_DELETE_FILE.to_string(), ManifestStatus::Existing),
-        ]);
+        assert_eq!(
+            entries,
+            vec![
+                (REMOVED_DELETE_FILE.to_string(), ManifestStatus::Deleted),
+                (RETAINED_DELETE_FILE.to_string(), ManifestStatus::Existing),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -3784,8 +4068,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_delete_cleanup_sequence_override() {
+    /// `make_v2_table_with_delete_manifest` plus a later snapshot that reuses its manifest
+    /// list, so the table's last sequence number is newer than both delete files.
+    async fn make_v2_table_with_older_delete_files() -> Table {
         let table = make_v2_table_with_delete_manifest().await;
         let parent = table.metadata().current_snapshot().unwrap();
         let later_snapshot_id = PARENT_SNAPSHOT_ID + 1;
@@ -3815,7 +4100,12 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = table.with_metadata(Arc::new(metadata));
+        table.with_metadata(Arc::new(metadata))
+    }
+
+    #[tokio::test]
+    async fn test_delete_cleanup_sequence_override() {
+        let table = make_v2_table_with_older_delete_files().await;
         let added_file = DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path("test/compacted.parquet".to_string())
@@ -3875,6 +4165,453 @@ mod tests {
                 .iter()
                 .all(|status| *status == ManifestStatus::Deleted)
         );
+    }
+
+    fn assert_summary_values(snapshot: &Snapshot, expected: &[(&str, &str)]) {
+        let summary = &snapshot.summary().additional_properties;
+        for (key, value) in expected {
+            assert_eq!(
+                summary.get(*key).map(String::as_str),
+                Some(*value),
+                "{key} in {summary:?}"
+            );
+        }
+    }
+
+    /// The delete filter manager drops delete files older than every live data file. The
+    /// summary must count them; otherwise the stale totals carry into every later snapshot.
+    #[tokio::test]
+    async fn test_rewrite_summary_counts_delete_files_dropped_by_sequence_number() {
+        let table = make_v2_table_with_older_delete_files().await;
+        // Zero records: this add-only REPLACE removes no data, and a REPLACE must not
+        // add more records than it replaces.
+        let added_file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/compacted.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(0)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap();
+
+        let action = Transaction::new(&table)
+            .rewrite_files()
+            .add_data_files([added_file]);
+        let snapshot = committed_snapshot(Arc::new(action).commit(&table).await.unwrap());
+
+        let delete_statuses = delete_file_statuses(&table, &snapshot).await;
+        assert_eq!(
+            delete_statuses,
+            vec![ManifestStatus::Deleted, ManifestStatus::Deleted]
+        );
+        assert_summary_values(
+            &snapshot,
+            &[
+                ("removed-delete-files", "2"),
+                ("removed-position-delete-files", "2"),
+                ("removed-position-deletes", "2"),
+                ("total-delete-files", "0"),
+                ("total-position-deletes", "0"),
+                ("total-files-size", "100"),
+            ],
+        );
+    }
+
+    /// Compacting every data file in a table whose position deletes carry no
+    /// `referenced-data-file` (as CDC writers commonly produce) drops those deletes through
+    /// the sequence-number cleanup, not by name. The summary must count them, or
+    /// `total-delete-files` keeps growing with every compaction.
+    #[tokio::test]
+    async fn test_full_rewrite_summary_counts_unreferenced_position_deletes() {
+        let base = retry_test_table();
+        let first = retry_test_data_file("test/cdc-data-1.parquet");
+        let second = retry_test_data_file("test/cdc-data-2.parquet");
+        let data_manifest = write_retry_test_manifest(
+            &base,
+            "memory:///test/location/metadata/cdc-data.avro",
+            801,
+            1,
+            vec![first.clone(), second.clone()],
+        )
+        .await;
+        let mut delete_manifests = Vec::new();
+        for index in 1..=2 {
+            delete_manifests.push(
+                write_retry_test_added_delete_manifest(
+                    &base,
+                    &format!("memory:///test/location/metadata/cdc-delete-{index}.avro"),
+                    801,
+                    1,
+                    retry_test_position_delete_file(
+                        &format!("test/cdc-position-delete-{index}.parquet"),
+                        None,
+                    ),
+                )
+                .await,
+            );
+        }
+        let mut manifests = vec![data_manifest];
+        manifests.extend(delete_manifests);
+        let written = write_retry_test_snapshot(
+            &base,
+            "memory:///test/location/metadata/list-801.avro",
+            801,
+            2,
+            None,
+            manifests,
+            2,
+        )
+        .await;
+        let snapshot = Snapshot::builder()
+            .with_snapshot_id(801)
+            .with_timestamp_ms(written.timestamp_ms())
+            // Newer than the data and delete files, so the compacted file is written at a
+            // later sequence number and the old deletes no longer apply to any live file.
+            .with_sequence_number(2)
+            .with_schema_id(0)
+            .with_manifest_list(written.manifest_list())
+            .with_summary(Summary {
+                operation: Operation::Overwrite,
+                additional_properties: HashMap::from(
+                    [
+                        ("total-data-files", "2"),
+                        ("total-records", "20"),
+                        ("total-delete-files", "2"),
+                        ("total-position-deletes", "2"),
+                        ("total-equality-deletes", "0"),
+                        ("total-files-size", "400"),
+                    ]
+                    .map(|(key, value)| (key.to_string(), value.to_string())),
+                ),
+            })
+            .build();
+        let table = retry_test_table_at_snapshot(&base, snapshot);
+
+        let compacted = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/cdc-compacted.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(18)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap();
+        let action = Transaction::new(&table)
+            .rewrite_files()
+            .delete_files([first, second])
+            .add_data_files([compacted]);
+        let snapshot = committed_snapshot(Arc::new(action).commit(&table).await.unwrap());
+
+        assert_eq!(
+            delete_file_statuses(&table, &snapshot).await,
+            vec![ManifestStatus::Deleted, ManifestStatus::Deleted]
+        );
+        assert_summary_values(
+            &snapshot,
+            &[
+                ("deleted-data-files", "2"),
+                ("removed-delete-files", "2"),
+                ("removed-position-deletes", "2"),
+                ("total-data-files", "1"),
+                ("total-records", "18"),
+                ("total-delete-files", "0"),
+                ("total-position-deletes", "0"),
+                ("total-files-size", "100"),
+            ],
+        );
+    }
+
+    /// TEMPORARY (LAK-409): remove with `SnapshotProducer::reconcile_summary_totals_temporary`.
+    ///
+    /// A table whose summary totals were inflated by earlier commits (delete files dropped but
+    /// never subtracted) gets all six totals recounted from its manifests by the next commit,
+    /// instead of carrying the wrong ones forward.
+    #[tokio::test]
+    async fn test_commit_corrects_summary_totals_inflated_by_earlier_commits() {
+        let base = retry_test_table();
+        let first = retry_test_data_file("test/inflated-data-1.parquet");
+        let second = retry_test_data_file("test/inflated-data-2.parquet");
+        let mut manifests = vec![
+            write_retry_test_manifest(
+                &base,
+                "memory:///test/location/metadata/inflated-data.avro",
+                802,
+                1,
+                vec![first.clone(), second],
+            )
+            .await,
+        ];
+        for index in 1..=2 {
+            manifests.push(
+                write_retry_test_added_delete_manifest(
+                    &base,
+                    &format!("memory:///test/location/metadata/inflated-delete-{index}.avro"),
+                    802,
+                    1,
+                    retry_test_position_delete_file(
+                        &format!("test/inflated-position-delete-{index}.parquet"),
+                        None,
+                    ),
+                )
+                .await,
+            );
+        }
+        let written = write_retry_test_snapshot(
+            &base,
+            "memory:///test/location/metadata/list-802.avro",
+            802,
+            1,
+            None,
+            manifests,
+            2,
+        )
+        .await;
+        let snapshot = Snapshot::builder()
+            .with_snapshot_id(802)
+            .with_timestamp_ms(written.timestamp_ms())
+            .with_sequence_number(1)
+            .with_schema_id(0)
+            .with_manifest_list(written.manifest_list())
+            // Live: 2 data files (10 records, 100 bytes each) and 2 position delete files
+            // (1 record, 100 bytes each). The delete totals and size are inflated.
+            .with_summary(Summary {
+                operation: Operation::Overwrite,
+                additional_properties: HashMap::from(
+                    [
+                        ("total-data-files", "2"),
+                        ("total-records", "20"),
+                        ("total-delete-files", "50"),
+                        ("total-position-deletes", "60"),
+                        ("total-equality-deletes", "7"),
+                        ("total-files-size", "5000"),
+                    ]
+                    .map(|(key, value)| (key.to_string(), value.to_string())),
+                ),
+            })
+            .build();
+        let table = retry_test_table_at_snapshot(&base, snapshot);
+
+        // Rewriting one of the two data files keeps the other live at the deletes' sequence
+        // number, so both delete files stay live.
+        let compacted = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/inflated-compacted.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(80)
+            .record_count(9)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap();
+        let action = Transaction::new(&table)
+            .rewrite_files()
+            .delete_files([first])
+            .add_data_files([compacted]);
+        let snapshot = committed_snapshot(Arc::new(action).commit(&table).await.unwrap());
+
+        assert_summary_values(
+            &snapshot,
+            &[
+                ("deleted-data-files", "1"),
+                ("added-data-files", "1"),
+                ("total-data-files", "2"),
+                ("total-records", "19"),
+                ("total-delete-files", "2"),
+                ("total-position-deletes", "2"),
+                ("total-equality-deletes", "0"),
+                ("total-files-size", "380"),
+            ],
+        );
+    }
+
+    /// A delete file live in two manifests was counted twice in the totals when it was
+    /// added, so dropping both entries must subtract it twice, as iceberg-java's
+    /// `ManifestFilterManager.buildSummary` does. Otherwise the total stays one too high.
+    #[tokio::test]
+    async fn test_rewrite_summary_counts_delete_file_dropped_from_two_manifests() {
+        let base = retry_test_table();
+        let data = retry_test_data_file("test/dup-data.parquet");
+        let duplicated = retry_test_position_delete_file("test/dup-position-delete.parquet", None);
+        let mut manifests = vec![
+            write_retry_test_manifest(
+                &base,
+                "memory:///test/location/metadata/dup-data.avro",
+                901,
+                1,
+                vec![data.clone()],
+            )
+            .await,
+        ];
+        for index in 1..=2 {
+            manifests.push(
+                write_retry_test_added_delete_manifest(
+                    &base,
+                    &format!("memory:///test/location/metadata/dup-delete-{index}.avro"),
+                    901,
+                    1,
+                    duplicated.clone(),
+                )
+                .await,
+            );
+        }
+        let written = write_retry_test_snapshot(
+            &base,
+            "memory:///test/location/metadata/list-901.avro",
+            901,
+            2,
+            None,
+            manifests,
+            1,
+        )
+        .await;
+        let snapshot = Snapshot::builder()
+            .with_snapshot_id(901)
+            .with_timestamp_ms(written.timestamp_ms())
+            .with_sequence_number(2)
+            .with_schema_id(0)
+            .with_manifest_list(written.manifest_list())
+            .with_summary(Summary {
+                operation: Operation::Overwrite,
+                additional_properties: HashMap::from(
+                    [
+                        ("total-data-files", "1"),
+                        ("total-records", "10"),
+                        ("total-delete-files", "2"),
+                        ("total-position-deletes", "2"),
+                        ("total-equality-deletes", "0"),
+                        ("total-files-size", "300"),
+                    ]
+                    .map(|(key, value)| (key.to_string(), value.to_string())),
+                ),
+            })
+            .build();
+        let table = retry_test_table_at_snapshot(&base, snapshot);
+
+        let compacted = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/dup-compacted.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(9)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap();
+        let action = Transaction::new(&table)
+            .rewrite_files()
+            .delete_files([data])
+            .add_data_files([compacted]);
+        let snapshot = committed_snapshot(Arc::new(action).commit(&table).await.unwrap());
+
+        assert_eq!(
+            delete_file_statuses(&table, &snapshot).await,
+            vec![ManifestStatus::Deleted, ManifestStatus::Deleted]
+        );
+        assert_summary_values(
+            &snapshot,
+            &[
+                ("removed-delete-files", "2"),
+                ("removed-position-deletes", "2"),
+                ("total-delete-files", "0"),
+                ("total-position-deletes", "0"),
+                ("total-files-size", "100"),
+            ],
+        );
+    }
+
+    /// A retry that reuses the first attempt's manifests must still count the delete files
+    /// the first attempt's filter dropped, since the reused manifests no longer contain them.
+    #[tokio::test]
+    async fn test_rewrite_retry_summary_counts_filtered_delete_files() {
+        let base = retry_test_table();
+        let removed = retry_test_data_file("test/dangling-input.parquet");
+        let retained = retry_test_data_file("test/dangling-retained.parquet");
+        let data_manifest = write_retry_test_manifest(
+            &base,
+            "memory:///test/location/metadata/dangling-data.avro",
+            701,
+            1,
+            vec![removed.clone(), retained],
+        )
+        .await;
+        let delete_manifest = write_retry_test_added_delete_manifest(
+            &base,
+            "memory:///test/location/metadata/dangling-delete.avro",
+            701,
+            1,
+            retry_test_position_delete_file(
+                "test/dangling-position-delete.parquet",
+                Some(removed.file_path()),
+            ),
+        )
+        .await;
+        let snapshot = write_retry_test_snapshot(
+            &base,
+            "memory:///test/location/metadata/list-701.avro",
+            701,
+            1,
+            None,
+            vec![data_manifest.clone(), delete_manifest.clone()],
+            2,
+        )
+        .await;
+        let table_v1 = retry_test_table_at_snapshot(&base, snapshot);
+
+        // Removing the data file leaves the position delete that references it dangling.
+        let action = Arc::new(
+            Transaction::new(&table_v1)
+                .rewrite_files()
+                .set_new_data_file_sequence_number(1)
+                .delete_files([removed])
+                .add_data_files([retry_test_data_file("test/dangling-replacement.parquet")]),
+        );
+        let expected = [
+            ("removed-delete-files", "1"),
+            ("removed-position-delete-files", "1"),
+            ("removed-position-deletes", "1"),
+        ];
+        let first_snapshot =
+            committed_snapshot(Arc::clone(&action).commit(&table_v1).await.unwrap());
+        assert_summary_values(&first_snapshot, &expected);
+
+        let appended_manifest = write_retry_test_added_manifest(
+            &base,
+            "memory:///test/location/metadata/dangling-concurrent.avro",
+            702,
+            2,
+            retry_test_data_file("test/dangling-concurrent.parquet"),
+        )
+        .await;
+        let snapshot = write_retry_test_snapshot(
+            &table_v1,
+            "memory:///test/location/metadata/list-702.avro",
+            702,
+            2,
+            Some(701),
+            vec![
+                data_manifest.clone(),
+                delete_manifest.clone(),
+                appended_manifest,
+            ],
+            3,
+        )
+        .await;
+        let table_v2 = retry_test_table_at_snapshot(&table_v1, snapshot);
+
+        // Remove the original manifests as a tripwire: only the reuse path can commit now.
+        for manifest in [&data_manifest, &delete_manifest] {
+            table_v2
+                .file_io()
+                .delete(&manifest.manifest_path)
+                .await
+                .unwrap();
+        }
+        let retry_snapshot =
+            committed_snapshot(Arc::clone(&action).commit(&table_v2).await.unwrap());
+        assert_summary_values(&retry_snapshot, &expected);
     }
 
     #[tokio::test]
@@ -4034,16 +4771,19 @@ mod tests {
             );
         }
         statuses.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        assert_eq!(statuses, vec![
-            (
-                "test/old-spec-removed.parquet".to_string(),
-                ManifestStatus::Deleted,
-            ),
-            (
-                "test/old-spec-survivor.parquet".to_string(),
-                ManifestStatus::Existing,
-            ),
-        ]);
+        assert_eq!(
+            statuses,
+            vec![
+                (
+                    "test/old-spec-removed.parquet".to_string(),
+                    ManifestStatus::Deleted,
+                ),
+                (
+                    "test/old-spec-survivor.parquet".to_string(),
+                    ManifestStatus::Existing,
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -4231,10 +4971,13 @@ mod tests {
             }
         }
         added.sort();
-        assert_eq!(added, vec![
-            (0, "test/old-spec-compacted.parquet".to_string()),
-            (1, "test/default-spec-added.parquet".to_string()),
-        ]);
+        assert_eq!(
+            added,
+            vec![
+                (0, "test/old-spec-compacted.parquet".to_string()),
+                (1, "test/default-spec-added.parquet".to_string()),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -4323,10 +5066,13 @@ mod tests {
             &updates[1],
             TableUpdate::SetSnapshotRef { ref_name, .. } if ref_name == "staging"
         ));
-        assert_eq!(requirements[1], TableRequirement::RefSnapshotIdMatch {
-            r#ref: "staging".to_string(),
-            snapshot_id: Some(PARENT_SNAPSHOT_ID),
-        });
+        assert_eq!(
+            requirements[1],
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: "staging".to_string(),
+                snapshot_id: Some(PARENT_SNAPSHOT_ID),
+            }
+        );
     }
 
     #[cfg(feature = "encryption")]
@@ -4591,10 +5337,25 @@ mod tests {
         }
         dv_entries.sort_unstable_by_key(|entry| entry.1);
 
-        assert_eq!(dv_entries, vec![
-            (Some(DATA_A.to_string()), Some(4), ManifestStatus::Deleted),
-            (Some(DATA_B.to_string()), Some(68), ManifestStatus::Existing),
-        ]);
+        assert_eq!(
+            dv_entries,
+            vec![
+                (Some(DATA_A.to_string()), Some(4), ManifestStatus::Deleted),
+                (Some(DATA_B.to_string()), Some(68), ManifestStatus::Existing),
+            ]
+        );
+        // The dropped DV is counted once in the summary; its neighbour is untouched.
+        assert_summary_values(
+            snapshot,
+            &[
+                ("removed-delete-files", "1"),
+                ("removed-position-deletes", "1"),
+                ("total-delete-files", "1"),
+                ("total-position-deletes", "1"),
+                ("total-data-files", "2"),
+                ("total-files-size", "556"),
+            ],
+        );
 
         let action = Transaction::new(&table)
             .rewrite_files()
@@ -4631,10 +5392,15 @@ mod tests {
         }
         offsets_and_statuses.sort_unstable_by_key(|entry| entry.0);
 
-        assert_eq!(offsets_and_statuses, vec![
-            (4, ManifestStatus::Deleted),
-            (68, ManifestStatus::Existing),
-        ]);
+        assert_eq!(
+            offsets_and_statuses,
+            vec![(4, ManifestStatus::Deleted), (68, ManifestStatus::Existing),]
+        );
+        // An explicitly removed DV is also dropped by the filter; count it only once.
+        assert_summary_values(
+            snapshot,
+            &[("removed-delete-files", "1"), ("total-delete-files", "1")],
+        );
     }
 
     // --- `validate_from_snapshot` / apache/iceberg#2308 regression tests ---
@@ -4854,14 +5620,17 @@ mod tests {
         };
 
         let metadata = metadata_builder
-            .set_ref(MAIN_BRANCH, SnapshotReference {
-                snapshot_id: tip_snapshot_id,
-                retention: SnapshotRetention::Branch {
-                    min_snapshots_to_keep: None,
-                    max_snapshot_age_ms: None,
-                    max_ref_age_ms: None,
+            .set_ref(
+                MAIN_BRANCH,
+                SnapshotReference {
+                    snapshot_id: tip_snapshot_id,
+                    retention: SnapshotRetention::Branch {
+                        min_snapshots_to_keep: None,
+                        max_snapshot_age_ms: None,
+                        max_ref_age_ms: None,
+                    },
                 },
-            })
+            )
             .unwrap()
             .build()
             .unwrap()
@@ -4900,10 +5669,10 @@ mod tests {
             TARGET_DATA_FILE,
             false,
         );
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Append, vec![(
-            new_delete,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Append,
+            vec![(new_delete, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
@@ -4912,9 +5681,10 @@ mod tests {
             .set_new_data_file_sequence_number(STARTING_SEQUENCE_NUMBER);
 
         let err = expect_err(Arc::new(action).commit(&table).await);
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert!(
-            err.message().contains("found new position delete"),
+            err.message()
+                .contains("row-level deletes added after starting snapshot"),
             "unexpected message: {}",
             err.message()
         );
@@ -4928,10 +5698,10 @@ mod tests {
             TARGET_DATA_FILE,
             false,
         );
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Overwrite, vec![(
-            new_delete,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Overwrite,
+            vec![(new_delete, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
@@ -4940,21 +5710,15 @@ mod tests {
             .set_new_data_file_sequence_number(STARTING_SEQUENCE_NUMBER);
 
         let err = expect_err(Arc::new(action).commit(&table).await);
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert!(
-            err.message().contains("found new position delete"),
+            err.message()
+                .contains("row-level deletes added after starting snapshot"),
             "unexpected message: {}",
             err.message()
         );
         assert!(!err.retryable(), "conflict must not be retryable");
-        assert!(
-            err.context().contains(&(
-                crate::transaction::CONCURRENT_DELETE_CONFLICT_CONTEXT_KEY,
-                crate::transaction::CONCURRENT_DELETE_CONFLICT_CONTEXT_VALUE.to_string()
-            )),
-            "conflict must carry the stable context marker callers key off of: {:?}",
-            err.context()
-        );
+        assert_eq!(conflicting_paths(&err), vec![TARGET_DATA_FILE.to_string()]);
     }
 
     #[tokio::test]
@@ -4965,10 +5729,10 @@ mod tests {
             TARGET_DATA_FILE,
             true,
         );
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Overwrite, vec![(
-            new_dv,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Overwrite,
+            vec![(new_dv, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
@@ -4977,9 +5741,10 @@ mod tests {
             .set_new_data_file_sequence_number(STARTING_SEQUENCE_NUMBER);
 
         let err = expect_err(Arc::new(action).commit(&table).await);
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert!(
-            err.message().contains("found new position delete"),
+            err.message()
+                .contains("row-level deletes added after starting snapshot"),
             "a deletion vector must be caught the same way as a legacy position delete: {}",
             err.message()
         );
@@ -4988,10 +5753,10 @@ mod tests {
     #[tokio::test]
     async fn test_validate_from_snapshot_ignores_new_equality_delete_with_seq_override() {
         let new_delete = equality_delete(&make_v2_minimal_table(), "test/eq-del.parquet");
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Overwrite, vec![(
-            new_delete,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Overwrite,
+            vec![(new_delete, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
@@ -5005,19 +5770,20 @@ mod tests {
     #[tokio::test]
     async fn test_validate_from_snapshot_fails_on_new_equality_delete_without_seq_override() {
         let new_delete = equality_delete(&make_v2_minimal_table(), "test/eq-del.parquet");
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Overwrite, vec![(
-            new_delete,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Overwrite,
+            vec![(new_delete, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
         let action = rewrite_action(removed).validate_from_snapshot(STARTING_SNAPSHOT_ID);
 
         let err = expect_err(Arc::new(action).commit(&table).await);
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert!(
-            err.message().contains("found new delete"),
+            err.message()
+                .contains("row-level deletes added after starting snapshot"),
             "unexpected message: {}",
             err.message()
         );
@@ -5031,10 +5797,10 @@ mod tests {
             OTHER_DATA_FILE,
             false,
         );
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Overwrite, vec![(
-            new_delete,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Overwrite,
+            vec![(new_delete, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
@@ -5050,10 +5816,10 @@ mod tests {
             TARGET_DATA_FILE,
             false,
         );
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Overwrite, vec![(
-            new_delete,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Overwrite,
+            vec![(new_delete, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
@@ -5069,10 +5835,10 @@ mod tests {
             TARGET_DATA_FILE,
             false,
         );
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Overwrite, vec![(
-            stale_delete,
-            STARTING_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Overwrite,
+            vec![(stale_delete, STARTING_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
@@ -5089,20 +5855,12 @@ mod tests {
         let action = rewrite_action(removed).validate_from_snapshot(EXPIRED_SNAPSHOT_ID);
 
         let err = expect_err(Arc::new(action).commit(&table).await);
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert!(
             err.message()
-                .contains("is not present in the table metadata"),
+                .contains("is not an ancestor of the target branch head"),
             "unexpected message: {}",
             err.message()
-        );
-        assert!(
-            err.context().contains(&(
-                crate::transaction::CONCURRENT_DELETE_CONFLICT_CONTEXT_KEY,
-                crate::transaction::CONCURRENT_DELETE_CONFLICT_CONTEXT_VALUE.to_string()
-            )),
-            "must also carry the stable context marker: {:?}",
-            err.context()
         );
     }
 
@@ -5137,19 +5895,12 @@ mod tests {
         let action = rewrite_action(removed).validate_from_snapshot(DISCONNECTED_SNAPSHOT_ID);
 
         let err = expect_err(Arc::new(action).commit(&table).await);
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert!(
-            err.message().contains("Cannot determine history"),
+            err.message()
+                .contains("is not an ancestor of the target branch head"),
             "unexpected message: {}",
             err.message()
-        );
-        assert!(
-            err.context().contains(&(
-                crate::transaction::CONCURRENT_DELETE_CONFLICT_CONTEXT_KEY,
-                crate::transaction::CONCURRENT_DELETE_CONFLICT_CONTEXT_VALUE.to_string()
-            )),
-            "broken ancestry must also carry the stable context marker: {:?}",
-            err.context()
         );
     }
 
@@ -5157,10 +5908,10 @@ mod tests {
     async fn test_validate_from_snapshot_ok_when_equality_delete_in_different_partition() {
         let new_delete =
             equality_delete_in_partition(&make_v2_minimal_table(), "test/eq-del.parquet", 999);
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Overwrite, vec![(
-            new_delete,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Overwrite,
+            vec![(new_delete, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
@@ -5172,10 +5923,10 @@ mod tests {
     async fn test_validate_from_snapshot_fails_on_multi_file_position_delete() {
         let new_delete =
             multi_file_position_delete(&make_v2_minimal_table(), "test/multi-del.parquet", None);
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Overwrite, vec![(
-            new_delete,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Overwrite,
+            vec![(new_delete, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
@@ -5184,9 +5935,10 @@ mod tests {
             .set_new_data_file_sequence_number(STARTING_SEQUENCE_NUMBER);
 
         let err = expect_err(Arc::new(action).commit(&table).await);
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert!(
-            err.message().contains("found new position delete file"),
+            err.message()
+                .contains("row-level deletes added after starting snapshot"),
             "unexpected message: {}",
             err.message()
         );
@@ -5200,10 +5952,10 @@ mod tests {
             "test/multi-del.parquet",
             Some((OTHER_DATA_FILE, OTHER_DATA_FILE)),
         );
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Overwrite, vec![(
-            new_delete,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Overwrite,
+            vec![(new_delete, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
@@ -5242,10 +5994,10 @@ mod tests {
             TARGET_DATA_FILE,
             false,
         );
-        let concurrent_table = make_v2_table_with_concurrent_snapshot(Operation::Append, vec![(
-            new_delete,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let concurrent_table = make_v2_table_with_concurrent_snapshot(
+            Operation::Append,
+            vec![(new_delete, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let starting_table = table_at_starting_snapshot(&concurrent_table);
         let removed = data_file(&concurrent_table, TARGET_DATA_FILE);
@@ -5269,9 +6021,10 @@ mod tests {
 
         // The retry rebases onto the tip that added the delete and must still reject it.
         let err = expect_err(action.commit(&concurrent_table).await);
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert!(
-            err.message().contains("found new position delete"),
+            err.message()
+                .contains("row-level deletes added after starting snapshot"),
             "unexpected message: {}",
             err.message()
         );
@@ -5285,10 +6038,10 @@ mod tests {
             TARGET_DATA_FILE,
             false,
         );
-        let table = make_v2_table_with_concurrent_snapshot(Operation::Append, vec![(
-            new_delete,
-            CONCURRENT_SEQUENCE_NUMBER,
-        )])
+        let table = make_v2_table_with_concurrent_snapshot(
+            Operation::Append,
+            vec![(new_delete, CONCURRENT_SEQUENCE_NUMBER)],
+        )
         .await;
         let removed = data_file(&table, TARGET_DATA_FILE);
 
@@ -5298,9 +6051,10 @@ mod tests {
             .validate_from_snapshot(STARTING_SNAPSHOT_ID);
 
         let err = expect_err(Arc::new(action).commit(&table).await);
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
         assert!(
-            err.message().contains("found new delete"),
+            err.message()
+                .contains("row-level deletes added after starting snapshot"),
             "unexpected message: {}",
             err.message()
         );
@@ -5416,22 +6170,34 @@ mod tests {
             write_retry_test_manifest(&base, &metadata_path("m2"), 105, 5, second_manifest).await,
             write_retry_test_manifest(&base, &metadata_path("m3"), 106, 6, vec![data("untouched")])
                 .await,
-            write_retry_test_delete_manifest(&base, &metadata_path("d1"), 102, 2, vec![
-                retry_test_position_delete_file(
-                    &format!("test/{name}-pos-kept-file.parquet"),
-                    Some(&format!("test/{name}-kept.parquet")),
-                ),
-                retry_test_position_delete_file(
-                    &format!("test/{name}-pos-removed-file.parquet"),
-                    Some(&format!("test/{name}-removed.parquet")),
-                ),
-                retry_test_equality_delete_file(&format!("test/{name}-eq-old.parquet")),
-            ])
+            write_retry_test_delete_manifest(
+                &base,
+                &metadata_path("d1"),
+                102,
+                2,
+                vec![
+                    retry_test_position_delete_file(
+                        &format!("test/{name}-pos-kept-file.parquet"),
+                        Some(&format!("test/{name}-kept.parquet")),
+                    ),
+                    retry_test_position_delete_file(
+                        &format!("test/{name}-pos-removed-file.parquet"),
+                        Some(&format!("test/{name}-removed.parquet")),
+                    ),
+                    retry_test_equality_delete_file(&format!("test/{name}-eq-old.parquet")),
+                ],
+            )
             .await,
-            write_retry_test_delete_manifest(&base, &metadata_path("d2"), 107, 7, vec![
-                retry_test_equality_delete_file(&format!("test/{name}-eq-new.parquet")),
-                removed_position_delete.clone(),
-            ])
+            write_retry_test_delete_manifest(
+                &base,
+                &metadata_path("d2"),
+                107,
+                7,
+                vec![
+                    retry_test_equality_delete_file(&format!("test/{name}-eq-new.parquet")),
+                    removed_position_delete.clone(),
+                ],
+            )
             .await,
         ];
         let snapshot =
@@ -5813,5 +6579,843 @@ mod tests {
         .await;
         let (_, removed_only) = live_row_ids(&table).await;
         assert_eq!(removed_only, 1, "a rewrite keeps only its own");
+    }
+
+    // ---- Concurrent-delete validation tests ported from risingwavelabs/iceberg-rust (b42cf8b2, 4e389b1f). ----
+
+    const CONFLICT_INPUT: &str = "test/conflict-input.parquet";
+    const CONFLICT_OTHER: &str = "test/conflict-other.parquet";
+
+    fn conflict_test_file(
+        table: &Table,
+        path: &str,
+        content: DataContentType,
+        partition: i64,
+    ) -> DataFileBuilder {
+        let mut builder = DataFileBuilder::default();
+        builder
+            .content(content)
+            .file_path(path.to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(10)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .partition(Struct::from_iter([Some(Literal::long(partition))]));
+        builder
+    }
+
+    fn conflict_test_position_delete(
+        table: &Table,
+        referenced_data_file: Option<&str>,
+        file_path_bounds: Option<(&str, &str)>,
+        partition: i64,
+    ) -> DataFile {
+        let mut builder = conflict_test_file(
+            table,
+            "test/concurrent-position-delete.parquet",
+            DataContentType::PositionDeletes,
+            partition,
+        );
+        builder.referenced_data_file(referenced_data_file.map(str::to_string));
+        if let Some((lower, upper)) = file_path_bounds {
+            builder
+                .lower_bounds(HashMap::from([(
+                    crate::delete_file_index::POSITION_DELETE_FILE_PATH_FIELD_ID,
+                    Datum::string(lower),
+                )]))
+                .upper_bounds(HashMap::from([(
+                    crate::delete_file_index::POSITION_DELETE_FILE_PATH_FIELD_ID,
+                    Datum::string(upper),
+                )]));
+        }
+        builder.build().unwrap()
+    }
+
+    fn conflict_test_equality_delete(table: &Table, partition: i64) -> DataFile {
+        conflict_test_file(
+            table,
+            "test/concurrent-equality-delete.parquet",
+            DataContentType::EqualityDeletes,
+            partition,
+        )
+        .equality_ids(Some(vec![1]))
+        .build()
+        .unwrap()
+    }
+
+    fn conflicting_paths(err: &Error) -> Vec<String> {
+        err.context()
+            .iter()
+            .filter(|(key, _)| *key == super::CONFLICTING_DATA_FILE_CONTEXT_KEY)
+            .map(|(_, value)| value.clone())
+            .collect()
+    }
+
+    /// Commit at S0 the input and an unrelated file, prepare a replacement of the input from
+    /// S0, let another writer commit `concurrent` row-level deletes, then commit the replacement.
+    async fn commit_replace_after_concurrent_deletes<M: ReplaceFilesMode>(
+        pin_data_sequence_to_start: bool,
+        concurrent: impl FnOnce(&Table) -> Vec<DataFile>,
+    ) -> crate::Result<Table> {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let input = conflict_test_file(&table, CONFLICT_INPUT, DataContentType::Data, 300)
+            .build()
+            .unwrap();
+        let other = conflict_test_file(&table, CONFLICT_OTHER, DataContentType::Data, 300)
+            .build()
+            .unwrap();
+        let tx = Transaction::new(&table);
+        let table_s0 = tx
+            .fast_append()
+            .add_data_files([input.clone(), other])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let s0 = table_s0.metadata().current_snapshot().unwrap().clone();
+
+        let replacement = conflict_test_file(
+            &table_s0,
+            "test/conflict-replacement.parquet",
+            DataContentType::Data,
+            300,
+        )
+        .build()
+        .unwrap();
+        let rewrite_tx = Transaction::new(&table_s0);
+        let mut action = super::ReplaceFilesAction::<M>::new()
+            .delete_files([input])
+            .add_data_files([replacement])
+            .set_check_file_existence(true)
+            .validate_from_snapshot(s0.snapshot_id());
+        if pin_data_sequence_to_start {
+            action = action.set_new_data_file_sequence_number(s0.sequence_number());
+        }
+        let rewrite_tx = action.apply(rewrite_tx).unwrap();
+
+        let tx = Transaction::new(&table_s0);
+        tx.fast_append()
+            .add_data_files(concurrent(&table_s0))
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+
+        rewrite_tx.commit(&catalog).await
+    }
+
+    /// Reproduces risingwavelabs/iceberg-rust#258 at the transaction level: a deletion vector
+    /// committed after the rewrite's starting snapshot for a file the rewrite replaces.
+    #[tokio::test]
+    async fn test_rewrite_rejects_new_deletion_vector_for_replaced_file() {
+        assert_rejects_new_deletion_vector_for_replaced_file::<Rewrite>().await;
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_rejects_new_deletion_vector_for_replaced_file() {
+        assert_rejects_new_deletion_vector_for_replaced_file::<Overwrite>().await;
+    }
+
+    async fn assert_rejects_new_deletion_vector_for_replaced_file<M: ReplaceFilesMode>() {
+        let result = commit_replace_after_concurrent_deletes::<M>(true, |table| {
+            vec![
+                conflict_test_file(
+                    table,
+                    "test/concurrent-dv.puffin",
+                    DataContentType::PositionDeletes,
+                    300,
+                )
+                .file_format(DataFileFormat::Puffin)
+                .referenced_data_file(Some(CONFLICT_INPUT.to_string()))
+                .content_offset(Some(4))
+                .content_size_in_bytes(Some(40))
+                .record_count(1)
+                .build()
+                .unwrap(),
+            ]
+        })
+        .await;
+
+        let err = match result {
+            Ok(_) => panic!("replace committed over a newer deletion vector for its input"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(!err.retryable());
+        assert_eq!(conflicting_paths(&err), vec![CONFLICT_INPUT.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_new_delete_conflict_rules() {
+        type Concurrent = fn(&Table) -> Vec<DataFile>;
+        let cases: [(&str, bool, Concurrent, bool); 11] = [
+            (
+                "referenced position delete for an unrelated file",
+                true,
+                |t| {
+                    vec![conflict_test_position_delete(
+                        t,
+                        Some(CONFLICT_OTHER),
+                        None,
+                        300,
+                    )]
+                },
+                false,
+            ),
+            (
+                "file_path bounds containing the input",
+                true,
+                |t| {
+                    vec![conflict_test_position_delete(
+                        t,
+                        None,
+                        Some(("test/a", "test/z")),
+                        300,
+                    )]
+                },
+                true,
+            ),
+            (
+                "file_path bounds equal to the input",
+                true,
+                |t| {
+                    vec![conflict_test_position_delete(
+                        t,
+                        None,
+                        Some((CONFLICT_INPUT, CONFLICT_INPUT)),
+                        300,
+                    )]
+                },
+                true,
+            ),
+            (
+                "file_path bounds excluding the input",
+                true,
+                |t| {
+                    vec![conflict_test_position_delete(
+                        t,
+                        None,
+                        Some((CONFLICT_OTHER, CONFLICT_OTHER)),
+                        300,
+                    )]
+                },
+                false,
+            ),
+            (
+                "unequal file_path bounds outside the input path in the input partition",
+                true,
+                |t| {
+                    vec![conflict_test_position_delete(
+                        t,
+                        None,
+                        Some(("test/x", "test/z")),
+                        300,
+                    )]
+                },
+                true,
+            ),
+            (
+                "position delete without bounds in the input partition",
+                true,
+                |t| vec![conflict_test_position_delete(t, None, None, 300)],
+                true,
+            ),
+            (
+                "position delete without bounds in another partition",
+                true,
+                |t| vec![conflict_test_position_delete(t, None, None, 301)],
+                false,
+            ),
+            (
+                "equality delete with replacement data pinned to the start",
+                true,
+                |t| vec![conflict_test_equality_delete(t, 300)],
+                false,
+            ),
+            (
+                "equality delete with replacement data at the commit sequence",
+                false,
+                |t| vec![conflict_test_equality_delete(t, 300)],
+                true,
+            ),
+            (
+                "equality delete in another partition",
+                false,
+                |t| vec![conflict_test_equality_delete(t, 301)],
+                false,
+            ),
+            (
+                "new data file only",
+                false,
+                |t| {
+                    vec![
+                        conflict_test_file(
+                            t,
+                            "test/concurrent-data.parquet",
+                            DataContentType::Data,
+                            300,
+                        )
+                        .build()
+                        .unwrap(),
+                    ]
+                },
+                false,
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (name, pin, concurrent, expect_conflict) in cases {
+            match (
+                commit_replace_after_concurrent_deletes::<Rewrite>(pin, concurrent).await,
+                expect_conflict,
+            ) {
+                (Ok(_), false) => {}
+                (Err(err), true)
+                    if err.kind() == ErrorKind::PreconditionFailed
+                        && conflicting_paths(&err) == vec![CONFLICT_INPUT.to_string()] => {}
+                (result, expected) => failures.push(format!(
+                    "{name}: expected conflict={expected}, got {:?}",
+                    result.map(|_| "committed")
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Where a test file lives after the partition spec evolves from `identity(x)` (spec 0) to
+    /// `identity(y)` (spec 1). Spec 2 is unpartitioned, so its equality deletes are global.
+    #[derive(Clone, Copy, Debug)]
+    enum CrossSpecPartition {
+        X(i64),
+        Y(i64),
+        Unpartitioned,
+    }
+
+    impl CrossSpecPartition {
+        fn spec_id_and_partition(self) -> (i32, Struct) {
+            match self {
+                CrossSpecPartition::X(x) => (0, Struct::from_iter([Some(Literal::long(x))])),
+                CrossSpecPartition::Y(y) => (1, Struct::from_iter([Some(Literal::long(y))])),
+                CrossSpecPartition::Unpartitioned => (2, Struct::empty()),
+            }
+        }
+    }
+
+    fn cross_spec_file(
+        path: &str,
+        content: DataContentType,
+        partition: CrossSpecPartition,
+    ) -> DataFile {
+        let (spec_id, partition) = partition.spec_id_and_partition();
+        let mut builder = DataFileBuilder::default();
+        builder
+            .content(content)
+            .file_path(path.to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(10)
+            .partition_spec_id(spec_id)
+            .partition(partition);
+        if content == DataContentType::EqualityDeletes {
+            builder.equality_ids(Some(vec![1]));
+        }
+        builder.build().unwrap()
+    }
+
+    /// Commit the input under spec 0 at S0, evolve the default spec to spec 1, prepare a rewrite
+    /// from S0 that adds `replacements`, let another writer commit an equality delete in
+    /// `delete_partition`, then commit the rewrite.
+    async fn commit_cross_spec_rewrite_after_equality_delete(
+        pin_data_sequence_to_start: bool,
+        replacements: &[CrossSpecPartition],
+        delete_partition: CrossSpecPartition,
+    ) -> crate::Result<Table> {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let tx = Transaction::new(&table);
+        let table_s0 = tx
+            .fast_append()
+            .add_data_files([cross_spec_file(
+                CONFLICT_INPUT,
+                DataContentType::Data,
+                CrossSpecPartition::X(300),
+            )])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let s0 = table_s0.metadata().current_snapshot().unwrap().clone();
+
+        let evolve_spec = crate::TableCommit::builder()
+            .ident(table_s0.identifier().clone())
+            .requirements(vec![])
+            .updates(vec![
+                TableUpdate::AddSpec {
+                    spec: UnboundPartitionSpec::builder()
+                        .with_spec_id(1)
+                        .add_partition_field(2, "y", crate::spec::Transform::Identity)
+                        .unwrap()
+                        .build(),
+                },
+                TableUpdate::AddSpec {
+                    spec: UnboundPartitionSpec::builder().with_spec_id(2).build(),
+                },
+                TableUpdate::SetDefaultSpec { spec_id: 1 },
+            ])
+            .build();
+        let table_evolved = crate::Catalog::update_table(&catalog, evolve_spec)
+            .await
+            .unwrap();
+        assert_eq!(table_evolved.metadata().default_partition_spec_id(), 1);
+        assert!(
+            table_evolved
+                .metadata()
+                .partition_spec_by_id(2)
+                .unwrap()
+                .is_unpartitioned()
+        );
+
+        let rewrite_tx = Transaction::new(&table_evolved);
+        let mut action = super::ReplaceFilesAction::<Rewrite>::new()
+            .delete_files([cross_spec_file(
+                CONFLICT_INPUT,
+                DataContentType::Data,
+                CrossSpecPartition::X(300),
+            )])
+            .add_data_files(replacements.iter().enumerate().map(|(index, partition)| {
+                cross_spec_file(
+                    &format!("test/cross-spec-replacement-{index}.parquet"),
+                    DataContentType::Data,
+                    *partition,
+                )
+            }))
+            .set_check_file_existence(true)
+            .validate_from_snapshot(s0.snapshot_id());
+        if pin_data_sequence_to_start {
+            action = action.set_new_data_file_sequence_number(s0.sequence_number());
+        }
+        let rewrite_tx = action.apply(rewrite_tx).unwrap();
+
+        let tx = Transaction::new(&table_evolved);
+        tx.fast_append()
+            .add_data_files([cross_spec_file(
+                "test/concurrent-equality-delete.parquet",
+                DataContentType::EqualityDeletes,
+                delete_partition,
+            )])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+
+        rewrite_tx.commit(&catalog).await
+    }
+
+    /// A rewrite that moves rows to another partition spec must not change which rows a new
+    /// equality delete removes. The reader applies a partition-scoped equality delete only to data
+    /// files with the same spec id and partition, so with a pinned data sequence number a new
+    /// delete can stop applying to the moved rows (they become visible again) or start applying
+    /// to them (they disappear). Both are conflicts.
+    #[tokio::test]
+    async fn test_rewrite_cross_spec_equality_delete_conflict_rules() {
+        use CrossSpecPartition::{Unpartitioned, X, Y};
+        let cases: [(&str, bool, &[CrossSpecPartition], CrossSpecPartition, bool); 10] = [
+            (
+                "pinned: input-spec delete does not apply to the output in a new spec",
+                true,
+                &[Y(7)],
+                X(300),
+                true,
+            ),
+            (
+                "pinned: output-spec delete would start to apply to the moved rows",
+                true,
+                &[Y(7)],
+                Y(7),
+                true,
+            ),
+            (
+                "pinned: input-spec delete with one of several outputs in a new spec",
+                true,
+                &[X(300), Y(7)],
+                X(300),
+                true,
+            ),
+            (
+                "pinned: output-spec delete in a partition with no output",
+                true,
+                &[Y(7)],
+                Y(8),
+                false,
+            ),
+            (
+                "pinned: input-spec delete in another partition",
+                true,
+                &[Y(7)],
+                X(301),
+                false,
+            ),
+            (
+                "pinned: input-spec delete with the output in the input spec",
+                true,
+                &[X(300)],
+                X(300),
+                false,
+            ),
+            (
+                "pinned: global delete applies to input and output",
+                true,
+                &[Y(7)],
+                Unpartitioned,
+                false,
+            ),
+            (
+                "pinned: input removed with no output",
+                true,
+                &[],
+                X(300),
+                false,
+            ),
+            (
+                "new sequence number: input-spec delete for the input",
+                false,
+                &[Y(7)],
+                X(300),
+                true,
+            ),
+            (
+                "new sequence number: output-spec delete is older than the output",
+                false,
+                &[Y(7)],
+                Y(7),
+                false,
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (name, pin, replacements, delete_partition, expect_conflict) in cases {
+            match (
+                commit_cross_spec_rewrite_after_equality_delete(
+                    pin,
+                    replacements,
+                    delete_partition,
+                )
+                .await,
+                expect_conflict,
+            ) {
+                (Ok(_), false) => {}
+                (Err(err), true)
+                    if err.kind() == ErrorKind::PreconditionFailed
+                        && !err.retryable()
+                        && conflicting_paths(&err) == vec![CONFLICT_INPUT.to_string()] => {}
+                (result, expected) => failures.push(format!(
+                    "{name}: expected conflict={expected}, got {:?}",
+                    result.map(|_| "committed")
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A retry that re-prepares from a newer head must validate again, not only the first attempt.
+    #[tokio::test]
+    async fn test_rewrite_retry_rejects_delete_committed_after_first_attempt() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let input = conflict_test_file(&table, CONFLICT_INPUT, DataContentType::Data, 300)
+            .build()
+            .unwrap();
+        let tx = Transaction::new(&table);
+        let table_s0 = tx
+            .fast_append()
+            .add_data_files([input.clone()])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let s0 = table_s0.metadata().current_snapshot().unwrap().clone();
+        let action = Arc::new(
+            Transaction::new(&table_s0)
+                .rewrite_files()
+                .delete_files([input])
+                .add_data_files([conflict_test_file(
+                    &table_s0,
+                    "test/conflict-replacement.parquet",
+                    DataContentType::Data,
+                    300,
+                )
+                .build()
+                .unwrap()])
+                .set_new_data_file_sequence_number(s0.sequence_number())
+                .validate_from_snapshot(s0.snapshot_id()),
+        );
+        // The first attempt prepares and caches manifests, then loses the race.
+        Arc::clone(&action).commit(&table_s0).await.unwrap();
+
+        let tx = Transaction::new(&table_s0);
+        let table_s1 = tx
+            .fast_append()
+            .add_data_files([conflict_test_position_delete(
+                &table_s0,
+                Some(CONFLICT_INPUT),
+                None,
+                300,
+            )])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+
+        let err = match Arc::clone(&action).commit(&table_s1).await {
+            Ok(_) => panic!("retry committed over a newer position delete for its input"),
+            Err(err) => err,
+        };
+        assert_eq!(conflicting_paths(&err), vec![CONFLICT_INPUT.to_string()]);
+    }
+
+    #[test]
+    fn test_new_deletes_need_a_newer_sequence_number_and_a_new_snapshot() {
+        const S1: i64 = 11;
+        let new_snapshot_ids = HashSet::from([S1]);
+        let delete_file = DataFileBuilder::default()
+            .content(DataContentType::PositionDeletes)
+            .file_path("test/delete.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition(Struct::empty())
+            .build()
+            .unwrap();
+        let entry = |status: ManifestStatus, snapshot_id: i64, sequence_number: i64| {
+            ManifestEntry::builder()
+                .status(status)
+                .snapshot_id(snapshot_id)
+                .sequence_number(sequence_number)
+                .data_file(delete_file.clone())
+                .build()
+        };
+        let starting_sequence_number = 5;
+        let is_new = |entry: &ManifestEntry| {
+            super::is_new_delete(entry, &new_snapshot_ids, starting_sequence_number)
+        };
+
+        assert!(is_new(&entry(ManifestStatus::Added, S1, 6)));
+        assert!(is_new(&entry(ManifestStatus::Existing, S1, 6)));
+        assert!(
+            !is_new(&entry(ManifestStatus::Added, S1, 5)),
+            "a rewritten delete that keeps its sequence number was already applied at the start"
+        );
+        assert!(!is_new(&entry(ManifestStatus::Added, 1, 6)));
+        assert!(!is_new(&entry(ManifestStatus::Deleted, S1, 6)));
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_validates_from_an_expired_starting_snapshot() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let input = conflict_test_file(&table, CONFLICT_INPUT, DataContentType::Data, 300)
+            .build()
+            .unwrap();
+        let tx = Transaction::new(&table);
+        let table_s0 = tx
+            .fast_append()
+            .add_data_files([input.clone()])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let s0 = table_s0.metadata().current_snapshot_id().unwrap();
+
+        let tx = Transaction::new(&table_s0);
+        let table_s1 = tx
+            .fast_append()
+            .add_data_files([conflict_test_position_delete(
+                &table_s0,
+                Some(CONFLICT_INPUT),
+                None,
+                300,
+            )])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let tx = Transaction::new(&table_s1);
+        let table_s1 = tx
+            .expire_snapshots()
+            .expire_snapshot_ids([s0])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        assert!(table_s1.metadata().snapshot_by_id(s0).is_none());
+
+        let tx = Transaction::new(&table_s1);
+        let err = tx
+            .rewrite_files()
+            .delete_files([input])
+            .add_data_files([conflict_test_file(
+                &table_s1,
+                "test/conflict-replacement.parquet",
+                DataContentType::Data,
+                300,
+            )
+            .build()
+            .unwrap()])
+            .validate_from_snapshot(s0)
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .expect_err("the delete committed after the expired starting snapshot conflicts");
+        assert_eq!(conflicting_paths(&err), vec![CONFLICT_INPUT.to_string()]);
+    }
+
+    async fn append_to_branch(
+        catalog: &impl crate::Catalog,
+        table: &Table,
+        branch: &str,
+        files: Vec<DataFile>,
+    ) -> Table {
+        let tx = Transaction::new(table);
+        tx.fast_append()
+            .set_target_branch(branch.to_string())
+            .add_data_files(files)
+            .apply(tx)
+            .unwrap()
+            .commit(catalog)
+            .await
+            .unwrap()
+    }
+
+    /// A rewrite on a branch other than `main` reads the history of that branch only: a delete
+    /// committed to `main` for the same path is not a conflict, a starting snapshot from `main`
+    /// is not an ancestor, and a delete committed to the branch is a conflict.
+    #[tokio::test]
+    async fn test_rewrite_on_a_branch_validates_against_that_branch_only() {
+        const BRANCH: &str = "ingestion";
+        let rewrite_on_branch = |table: &Table, input: &DataFile, starting_snapshot_id: i64| {
+            let tx = Transaction::new(table);
+            tx.rewrite_files()
+                .set_target_branch(BRANCH.to_string())
+                .delete_files([input.clone()])
+                .add_data_files([conflict_test_file(
+                    table,
+                    "test/conflict-replacement.parquet",
+                    DataContentType::Data,
+                    300,
+                )
+                .build()
+                .unwrap()])
+                .validate_from_snapshot(starting_snapshot_id)
+                .apply(tx)
+                .unwrap()
+        };
+        let delete_input = |table: &Table| {
+            vec![conflict_test_position_delete(
+                table,
+                Some(CONFLICT_INPUT),
+                None,
+                300,
+            )]
+        };
+
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let input = conflict_test_file(&table, CONFLICT_INPUT, DataContentType::Data, 300)
+            .build()
+            .unwrap();
+        let table_s0 = append_to_branch(&catalog, &table, BRANCH, vec![input.clone()]).await;
+        let s0 = table_s0
+            .metadata()
+            .snapshot_for_ref(BRANCH)
+            .unwrap()
+            .snapshot_id();
+        let table =
+            append_to_branch(&catalog, &table_s0, MAIN_BRANCH, delete_input(&table_s0)).await;
+        let main_snapshot_id = table.metadata().current_snapshot_id().unwrap();
+
+        let err = rewrite_on_branch(&table, &input, main_snapshot_id)
+            .commit(&catalog)
+            .await
+            .expect_err("a snapshot on main is not an ancestor of the branch");
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(conflicting_paths(&err).is_empty(), "{err}");
+
+        let committed = rewrite_on_branch(&table, &input, s0)
+            .commit(&catalog)
+            .await
+            .expect("a delete on main does not conflict with a rewrite on the branch");
+        assert_ne!(
+            committed
+                .metadata()
+                .snapshot_for_ref(BRANCH)
+                .unwrap()
+                .snapshot_id(),
+            s0
+        );
+
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let table_s0 = append_to_branch(&catalog, &table, BRANCH, vec![input.clone()]).await;
+        let s0 = table_s0
+            .metadata()
+            .snapshot_for_ref(BRANCH)
+            .unwrap()
+            .snapshot_id();
+        let table = append_to_branch(&catalog, &table_s0, BRANCH, delete_input(&table_s0)).await;
+        let err = rewrite_on_branch(&table, &input, s0)
+            .commit(&catalog)
+            .await
+            .expect_err("a delete on the branch conflicts");
+        assert_eq!(conflicting_paths(&err), vec![CONFLICT_INPUT.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_rejects_starting_snapshot_outside_branch_history() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let input = conflict_test_file(&table, CONFLICT_INPUT, DataContentType::Data, 300)
+            .build()
+            .unwrap();
+        let tx = Transaction::new(&table);
+        let table_s0 = tx
+            .fast_append()
+            .add_data_files([input.clone()])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+
+        let action = Arc::new(
+            Transaction::new(&table_s0)
+                .rewrite_files()
+                .delete_files([input])
+                .add_data_files([conflict_test_file(
+                    &table_s0,
+                    "test/conflict-replacement.parquet",
+                    DataContentType::Data,
+                    300,
+                )
+                .build()
+                .unwrap()])
+                .validate_from_snapshot(i64::MAX),
+        );
+        let err = match action.commit(&table_s0).await {
+            Ok(_) => panic!("rewrite validated from a snapshot that is not on the branch"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(!err.retryable());
     }
 }

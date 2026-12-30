@@ -801,12 +801,15 @@ pub mod tests {
                     env!("CARGO_MANIFEST_DIR")
                 ))
                 .unwrap();
-                let metadata_json = render_template(&template_json_str, context! {
-                    table_location => &table_location,
-                    manifest_list_1_location => &manifest_list1_location,
-                    manifest_list_2_location => &manifest_list2_location,
-                    table_metadata_1_location => &table_metadata1_location,
-                });
+                let metadata_json = render_template(
+                    &template_json_str,
+                    context! {
+                        table_location => &table_location,
+                        manifest_list_1_location => &manifest_list1_location,
+                        manifest_list_2_location => &manifest_list2_location,
+                        table_metadata_1_location => &table_metadata1_location,
+                    },
+                );
                 serde_json::from_str::<TableMetadata>(&metadata_json).unwrap()
             };
 
@@ -839,10 +842,13 @@ pub mod tests {
                     env!("CARGO_MANIFEST_DIR")
                 ))
                 .unwrap();
-                let metadata_json = render_template(&template_json_str, context! {
-                    table_location => &table_location,
-                    table_metadata_1_location => &table_metadata1_location,
-                });
+                let metadata_json = render_template(
+                    &template_json_str,
+                    context! {
+                        table_location => &table_location,
+                        table_metadata_1_location => &table_metadata1_location,
+                    },
+                );
                 serde_json::from_str::<TableMetadata>(&metadata_json).unwrap()
             };
 
@@ -910,12 +916,15 @@ pub mod tests {
                     env!("CARGO_MANIFEST_DIR")
                 ))
                 .unwrap();
-                let metadata_json = render_template(&template_json_str, context! {
-                    table_location => &table_location,
-                    manifest_list_1_location => &manifest_list1_location,
-                    manifest_list_2_location => &manifest_list2_location,
-                    table_metadata_1_location => &table_metadata1_location,
-                });
+                let metadata_json = render_template(
+                    &template_json_str,
+                    context! {
+                        table_location => &table_location,
+                        manifest_list_1_location => &manifest_list1_location,
+                        manifest_list_2_location => &manifest_list2_location,
+                        table_metadata_1_location => &table_metadata1_location,
+                    },
+                );
                 serde_json::from_str::<TableMetadata>(&metadata_json).unwrap()
             };
 
@@ -959,13 +968,16 @@ pub mod tests {
                     env!("CARGO_MANIFEST_DIR")
                 ))
                 .unwrap();
-                let metadata_json = render_template(&template_json_str, context! {
-                    table_location => &table_location,
-                    manifest_list_1_location => &manifest_list1_location,
-                    manifest_list_2_location => &manifest_list2_location,
-                    manifest_list_3_location => &manifest_list3_location,
-                    table_metadata_1_location => &table_metadata1_location,
-                });
+                let metadata_json = render_template(
+                    &template_json_str,
+                    context! {
+                        table_location => &table_location,
+                        manifest_list_1_location => &manifest_list1_location,
+                        manifest_list_2_location => &manifest_list2_location,
+                        manifest_list_3_location => &manifest_list3_location,
+                        table_metadata_1_location => &table_metadata1_location,
+                    },
+                );
                 Arc::new(serde_json::from_str::<TableMetadata>(&metadata_json).unwrap())
             };
 
@@ -1471,9 +1483,10 @@ pub mod tests {
             let values: BooleanArray = values.into();
             let col8 = Arc::new(values) as ArrayRef;
 
-            let to_write = RecordBatch::try_new(schema.clone(), vec![
-                col1, col2, col3, col4, col5, col6, col7, col8,
-            ])
+            let to_write = RecordBatch::try_new(
+                schema.clone(),
+                vec![col1, col2, col3, col4, col5, col6, col7, col8],
+            )
             .unwrap();
 
             // Write the Parquet files
@@ -1876,13 +1889,16 @@ pub mod tests {
                 )])),
             ]));
 
-            let batch = RecordBatch::try_new(del_schema.clone(), vec![
-                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
-                    data_path.to_string(),
-                    positions.len(),
-                ))) as ArrayRef,
-                Arc::new(Int64Array::from_iter_values(positions.iter().copied())) as ArrayRef,
-            ])
+            let batch = RecordBatch::try_new(
+                del_schema.clone(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                        data_path.to_string(),
+                        positions.len(),
+                    ))) as ArrayRef,
+                    Arc::new(Int64Array::from_iter_values(positions.iter().copied())) as ArrayRef,
+                ],
+            )
             .unwrap();
 
             let path = format!("{}/pos-del.parquet", &self.table_location);
@@ -2043,10 +2059,13 @@ pub mod tests {
             .unwrap();
         paths.sort();
 
-        assert_eq!(paths, vec![
-            format!("{}/data/102.parquet", fixture.table_location),
-            format!("{}/data/103.parquet", fixture.table_location),
-        ]);
+        assert_eq!(
+            paths,
+            vec![
+                format!("{}/data/102.parquet", fixture.table_location),
+                format!("{}/data/103.parquet", fixture.table_location),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2124,10 +2143,10 @@ pub mod tests {
         let fields = mapping.fields();
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].field_id(), Some(1));
-        assert_eq!(fields[0].names(), &[
-            "id".to_string(),
-            "record_id".to_string()
-        ]);
+        assert_eq!(
+            fields[0].names(),
+            &["id".to_string(), "record_id".to_string()]
+        );
     }
 
     #[test]
@@ -3320,14 +3339,17 @@ pub mod tests {
         .unwrap()
         .add_snapshot(snapshot)
         .unwrap()
-        .set_ref(MAIN_BRANCH, SnapshotReference {
-            snapshot_id: 1,
-            retention: SnapshotRetention::Branch {
-                min_snapshots_to_keep: None,
-                max_snapshot_age_ms: None,
-                max_ref_age_ms: None,
+        .set_ref(
+            MAIN_BRANCH,
+            SnapshotReference {
+                snapshot_id: 1,
+                retention: SnapshotRetention::Branch {
+                    min_snapshots_to_keep: None,
+                    max_snapshot_age_ms: None,
+                    max_ref_age_ms: None,
+                },
             },
-        })
+        )
         .unwrap()
         .build()
         .unwrap()

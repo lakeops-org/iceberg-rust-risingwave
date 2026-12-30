@@ -1623,9 +1623,10 @@ mod tests {
             None,
         );
 
-        assert_eq!(catalog.list_namespaces(None).await.unwrap(), vec![
-            NamespaceIdent::new("default".to_string())
-        ]);
+        assert_eq!(
+            catalog.list_namespaces(None).await.unwrap(),
+            vec![NamespaceIdent::new("default".to_string())]
+        );
         config_mock.assert_async().await;
         expired_token_mock.assert_async().await;
         refresh_oauth_mock.assert_async().await;
@@ -1685,9 +1686,10 @@ mod tests {
                     None,
                 );
 
-                assert_eq!(catalog.list_namespaces(None).await.unwrap(), vec![
-                    NamespaceIdent::new("default".to_string())
-                ]);
+                assert_eq!(
+                    catalog.list_namespaces(None).await.unwrap(),
+                    vec![NamespaceIdent::new("default".to_string())]
+                );
                 let context = catalog.context().await.unwrap();
                 assert_eq!(context.config.props[REST_CATALOG_PROP_AUTH_TYPE], auth_type);
                 assert_eq!(context.client.token().await, None);

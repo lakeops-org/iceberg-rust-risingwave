@@ -600,6 +600,124 @@ fn update_totals(
         .insert(total_property.to_string(), new_total.to_string());
 }
 
+// ---------------------------------------------------------------------------------------------
+// TEMPORARY FIX (LAK-409), remove once every affected table has had a corrected commit.
+//
+// Before `filtered_delete_files` was counted in `prepare_summary`, delete files that the delete
+// filter manager dropped during a compaction were never subtracted from the summary, so
+// `total-delete-files` (and the other delete totals) only grew. Every later snapshot carries the
+// wrong total forward, so fixing the bug alone does not repair tables that already have it.
+//
+// These helpers let `SnapshotProducer::commit_prepared` recount the totals from the commit's own
+// manifests and overwrite them when they disagree. Once the affected tables have been corrected,
+// delete this block, `SnapshotProducer::reconcile_summary_totals_temporary` and its call in
+// `commit_prepared`, and the tests marked LAK-409.
+// ---------------------------------------------------------------------------------------------
+
+/// The `total-*` summary values of a snapshot, counted from its live manifest entries.
+///
+/// TEMPORARY (LAK-409): see the note above.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LiveSummaryTotals {
+    data_files: u64,
+    delete_files: u64,
+    records: u64,
+    file_size: u64,
+    position_deletes: u64,
+    equality_deletes: u64,
+}
+
+impl LiveSummaryTotals {
+    /// Counts one live manifest entry, the way `UpdateMetrics::add_file` counts an added file,
+    /// so the result matches what the incremental totals would be had they never drifted.
+    pub(crate) fn add_live_file(&mut self, file: &DataFile) {
+        self.file_size += file.file_size_in_bytes;
+        match file.content_type() {
+            DataContentType::Data => {
+                self.data_files += 1;
+                self.records += file.record_count;
+            }
+            DataContentType::PositionDeletes => {
+                self.delete_files += 1;
+                self.position_deletes += file.record_count;
+            }
+            DataContentType::EqualityDeletes => {
+                self.delete_files += 1;
+                self.equality_deletes += file.record_count;
+            }
+        }
+    }
+
+    fn values(&self) -> [(&'static str, u64); 6] {
+        [
+            (TOTAL_DATA_FILES, self.data_files),
+            (TOTAL_DELETE_FILES, self.delete_files),
+            (TOTAL_RECORDS, self.records),
+            (TOTAL_FILE_SIZE, self.file_size),
+            (TOTAL_POSITION_DELETES, self.position_deletes),
+            (TOTAL_EQUALITY_DELETES, self.equality_deletes),
+        ]
+    }
+}
+
+/// Whether `summary`'s `total-data-files`, `total-delete-files` and `total-records` equal the
+/// live counts in `manifests` (the manifest list being committed). This reads no manifest, so it
+/// cannot check the other three totals. `None` when a manifest has no counts (optional in v1).
+///
+/// TEMPORARY (LAK-409): see the note above.
+pub(crate) fn summary_totals_match_manifest_list(
+    summary: &Summary,
+    manifests: &[ManifestFile],
+) -> Option<bool> {
+    let (mut data_files, mut delete_files, mut records) = (0u64, 0u64, 0u64);
+    for manifest in manifests {
+        let files =
+            u64::from(manifest.added_files_count?) + u64::from(manifest.existing_files_count?);
+        match manifest.content {
+            ManifestContentType::Data => {
+                data_files += files;
+                records += manifest.added_rows_count? + manifest.existing_rows_count?;
+            }
+            ManifestContentType::Deletes => delete_files += files,
+        }
+    }
+    let matches = |key: &str, live: u64| {
+        summary.additional_properties.get(key).map(String::as_str)
+            == Some(live.to_string().as_str())
+    };
+    Some(
+        matches(TOTAL_DATA_FILES, data_files)
+            && matches(TOTAL_DELETE_FILES, delete_files)
+            && matches(TOTAL_RECORDS, records),
+    )
+}
+
+/// Writes `live` into `summary`'s `total-*` values. Returns each changed value as
+/// `key: old -> new`, for the log.
+///
+/// TEMPORARY (LAK-409): see the note above.
+pub(crate) fn apply_live_summary_totals(
+    summary: &mut Summary,
+    live: &LiveSummaryTotals,
+) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (key, value) in live.values() {
+        let value = value.to_string();
+        let old = summary
+            .additional_properties
+            .insert(key.to_string(), value.clone());
+        if old.as_deref() != Some(value.as_str()) {
+            changed.push(format!(
+                "{key}: {} -> {value}",
+                old.as_deref().unwrap_or("unset")
+            ));
+        }
+    }
+    changed
+}
+
+// --------------------------- END TEMPORARY FIX (LAK-409) -------------------------------------
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -988,6 +1106,59 @@ mod tests {
         assert!(partition_summary.contains(&format!("{ADDED_FILE_SIZE}=200")));
         assert!(partition_summary.contains(&format!("{ADDED_DATA_FILES}=1")));
         assert!(partition_summary.contains(&format!("{ADDED_RECORDS}=20")));
+    }
+
+    /// TEMPORARY (LAK-409): remove with `summary_totals_match_manifest_list`.
+    #[test]
+    fn test_summary_totals_match_manifest_list() {
+        let manifest = |content, files: Option<u32>, rows: Option<u64>| ManifestFile {
+            manifest_path: "file://dummy.manifest".to_string(),
+            manifest_length: 0,
+            partition_spec_id: 0,
+            content,
+            sequence_number: 0,
+            min_sequence_number: 0,
+            added_snapshot_id: 0,
+            added_files_count: files,
+            existing_files_count: Some(1),
+            deleted_files_count: Some(4),
+            added_rows_count: rows,
+            existing_rows_count: Some(5),
+            deleted_rows_count: Some(40),
+            partitions: None,
+            key_metadata: None,
+            first_row_id: None,
+        };
+        let summary = |delete_files: &str| Summary {
+            operation: Operation::Replace,
+            additional_properties: HashMap::from(
+                [
+                    (TOTAL_DATA_FILES, "3"),
+                    (TOTAL_RECORDS, "15"),
+                    (TOTAL_DELETE_FILES, delete_files),
+                ]
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+            ),
+        };
+        // Data: 2 added + 1 existing files, 10 + 5 rows. Deletes: 1 added + 1 existing file.
+        let manifests = vec![
+            manifest(ManifestContentType::Data, Some(2), Some(10)),
+            manifest(ManifestContentType::Deletes, Some(1), Some(3)),
+        ];
+
+        assert_eq!(
+            summary_totals_match_manifest_list(&summary("2"), &manifests),
+            Some(true)
+        );
+        assert_eq!(
+            summary_totals_match_manifest_list(&summary("50"), &manifests),
+            Some(false)
+        );
+        let without_counts = vec![manifest(ManifestContentType::Data, None, Some(10))];
+        assert_eq!(
+            summary_totals_match_manifest_list(&summary("0"), &without_counts),
+            None
+        );
     }
 
     #[test]
